@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.instantvoicetranslate.audio.AudioCaptureManager
+import com.example.instantvoicetranslate.asr.CaptionMode
+import com.example.instantvoicetranslate.audio.InputMode
 import com.example.instantvoicetranslate.ui.theme.ThemeMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
@@ -20,6 +22,10 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 data class AppSettings(
     val audioSource: AudioCaptureManager.Source = AudioCaptureManager.Source.MICROPHONE,
+    /** Selected microphone input for a microphone capture session. */
+    val inputMode: InputMode = InputMode.PHONE_MICROPHONE,
+    /** Caption mode for microphone sessions. */
+    val captionMode: CaptionMode = CaptionMode.LIVE_TRANSLATED,
     val sourceLanguage: String = "en",
     val targetLanguage: String = "ru",
     val ttsSpeed: Float = 1.0f,
@@ -46,6 +52,8 @@ class SettingsRepository @Inject constructor(
 ) {
     companion object {
         private val KEY_AUDIO_SOURCE = stringPreferencesKey("audio_source")
+        private val KEY_INPUT_MODE = stringPreferencesKey("input_mode")
+        private val KEY_CAPTION_MODE = stringPreferencesKey("caption_mode")
         private val KEY_SOURCE_LANG = stringPreferencesKey("source_language")
         private val KEY_TARGET_LANG = stringPreferencesKey("target_language")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
@@ -68,6 +76,14 @@ class SettingsRepository @Inject constructor(
                 try { AudioCaptureManager.Source.valueOf(it) }
                 catch (_: Exception) { AudioCaptureManager.Source.MICROPHONE }
             } ?: AudioCaptureManager.Source.MICROPHONE,
+            inputMode = prefs[KEY_INPUT_MODE]?.let {
+                try { InputMode.valueOf(it) }
+                catch (_: Exception) { InputMode.PHONE_MICROPHONE }
+            } ?: InputMode.PHONE_MICROPHONE,
+            captionMode = prefs[KEY_CAPTION_MODE]?.let {
+                try { CaptionMode.valueOf(it) }
+                catch (_: Exception) { CaptionMode.LIVE_TRANSLATED }
+            } ?: CaptionMode.LIVE_TRANSLATED,
             sourceLanguage = prefs[KEY_SOURCE_LANG] ?: "en",
             targetLanguage = prefs[KEY_TARGET_LANG] ?: "ru",
             ttsSpeed = prefs[KEY_TTS_SPEED] ?: 1.0f,
@@ -90,6 +106,14 @@ class SettingsRepository @Inject constructor(
 
     suspend fun updateAudioSource(source: AudioCaptureManager.Source) {
         context.dataStore.edit { it[KEY_AUDIO_SOURCE] = source.name }
+    }
+
+    suspend fun updateInputMode(mode: InputMode) {
+        context.dataStore.edit { it[KEY_INPUT_MODE] = mode.name }
+    }
+
+    suspend fun updateCaptionMode(mode: CaptionMode) {
+        context.dataStore.edit { it[KEY_CAPTION_MODE] = mode.name }
     }
 
     suspend fun updateSourceLanguage(lang: String) {

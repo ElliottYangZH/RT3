@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -59,7 +60,10 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.instantvoicetranslate.R
+import com.example.instantvoicetranslate.asr.CaptionMode
 import com.example.instantvoicetranslate.audio.AudioCaptureManager
+import com.example.instantvoicetranslate.audio.InputMode
+import com.example.instantvoicetranslate.audio.RouteState
 import com.example.instantvoicetranslate.data.ModelStatus
 import com.example.instantvoicetranslate.ui.utils.LanguageUtils
 import com.example.instantvoicetranslate.ui.viewmodel.MainViewModel
@@ -78,6 +82,9 @@ fun MainScreen(
     val error by viewModel.error.collectAsStateWithLifecycle()
     val modelStatus by viewModel.modelStatus.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val routeState by viewModel.routeState.collectAsStateWithLifecycle()
+    val inputMode by viewModel.inputMode.collectAsStateWithLifecycle()
+    val interruption by viewModel.interruption.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
@@ -186,6 +193,28 @@ fun MainScreen(
                 onSelect = { viewModel.updateAudioSource(it) },
                 enabled = !isRunning,
             )
+
+            if (settings.audioSource == AudioCaptureManager.Source.MICROPHONE) {
+                Spacer(modifier = Modifier.height(8.dp))
+                InputModeSelector(
+                    selected = inputMode,
+                    onSelect = { viewModel.updateInputMode(it) },
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                CaptionModeSelector(
+                    selected = settings.captionMode,
+                    onSelect = { viewModel.updateCaptionMode(it) },
+                    enabled = !isRunning,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                RouteStateCard(
+                    routeState = routeState,
+                    interruption = interruption,
+                    isRunning = isRunning,
+                    onRetry = { viewModel.retryRoute() },
+                    onSwitchToPhone = { viewModel.updateInputMode(InputMode.PHONE_MICROPHONE) },
+                )
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -448,6 +477,116 @@ private fun AudioSourceSelector(
             }
         ) {
             Text(stringResource(R.string.audio_source_system_audio))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun InputModeSelector(
+    selected: InputMode,
+    onSelect: (InputMode) -> Unit,
+) {
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        SegmentedButton(
+            selected = selected == InputMode.PHONE_MICROPHONE,
+            onClick = { onSelect(InputMode.PHONE_MICROPHONE) },
+            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+            icon = {
+                Icon(
+                    Icons.Default.Mic,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        ) {
+            Text(stringResource(R.string.input_mode_phone))
+        }
+        SegmentedButton(
+            selected = selected == InputMode.HEADSET_MICROPHONE,
+            onClick = { onSelect(InputMode.HEADSET_MICROPHONE) },
+            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+            icon = {
+                Icon(
+                    Icons.Default.Headset,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        ) {
+            Text(stringResource(R.string.input_mode_headset))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CaptionModeSelector(
+    selected: CaptionMode,
+    onSelect: (CaptionMode) -> Unit,
+    enabled: Boolean,
+) {
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        SegmentedButton(
+            selected = selected == CaptionMode.LIVE_TRANSLATED,
+            onClick = { onSelect(CaptionMode.LIVE_TRANSLATED) },
+            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+            enabled = enabled,
+        ) {
+            Text(stringResource(R.string.caption_mode_live))
+        }
+        SegmentedButton(
+            selected = selected == CaptionMode.PHRASE_ONLY,
+            onClick = { onSelect(CaptionMode.PHRASE_ONLY) },
+            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+            enabled = enabled,
+        ) {
+            Text(stringResource(R.string.caption_mode_phrase))
+        }
+    }
+}
+
+@Composable
+private fun RouteStateCard(
+    routeState: RouteState,
+    interruption: String?,
+    isRunning: Boolean,
+    onRetry: () -> Unit,
+    onSwitchToPhone: () -> Unit,
+) {
+    val label = when (routeState) {
+        RouteState.IDLE -> stringResource(R.string.route_state_idle)
+        RouteState.VERIFYING -> stringResource(R.string.route_state_verifying)
+        RouteState.PHONE_ACTIVE -> stringResource(R.string.route_state_phone_active)
+        RouteState.HEADSET_ACTIVE -> stringResource(R.string.route_state_headset_active)
+        RouteState.ROUTE_LOST -> stringResource(R.string.route_state_route_lost)
+        RouteState.UNAVAILABLE -> stringResource(R.string.route_state_unavailable)
+    }
+    val needsAction = isRunning &&
+        (routeState == RouteState.ROUTE_LOST || routeState == RouteState.UNAVAILABLE)
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(text = label, style = MaterialTheme.typography.bodyMedium)
+            if (interruption != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = interruption,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (needsAction) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = onRetry) {
+                        Text(stringResource(R.string.action_retry_headset))
+                    }
+                    FilledTonalButton(onClick = onSwitchToPhone) {
+                        Text(stringResource(R.string.action_switch_to_phone))
+                    }
+                }
+            }
         }
     }
 }

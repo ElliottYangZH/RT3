@@ -152,6 +152,20 @@ class ModelDownloader @Inject constructor(
         private const val PUNCT_MODEL_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-online-punct-en-2024-08-06.tar.bz2"
         private val PUNCT_MODEL_FILES = setOf("model.int8.onnx", "bpe.vocab")
+
+        /** Silero VAD, 16 kHz export maintained by k2-fsa. MIT licensed. */
+        const val VAD_MODEL_FILE = "silero_vad.onnx"
+        private const val VAD_MODEL_URL =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+
+        /** SenseVoice INT8 covering zh, en, ja, ko and yue. */
+        const val SENSE_VOICE_DIR = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        private const val SENSE_VOICE_BASE_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
+        private val SENSE_VOICE_FILES = listOf(
+            ModelFile("model.int8.onnx", 239_233_841L),
+            ModelFile("tokens.txt", 315_894L),
+        )
     }
 
     data class ModelFile(val name: String, val approxSize: Long)
@@ -206,6 +220,54 @@ class ModelDownloader @Inject constructor(
     suspend fun ensurePunctModelAvailable() {
         if (isPunctModelReady()) return
         downloadPunctModel()
+    }
+
+    // ---------------------------------------------------------------- VAD and SenseVoice
+
+    fun getVadModelFile(): File = File(context.filesDir, VAD_MODEL_FILE)
+
+    fun isVadModelReady(): Boolean {
+        val file = getVadModelFile()
+        return file.exists() && file.length() > 0
+    }
+
+    suspend fun ensureVadModelAvailable() = withContext(Dispatchers.IO) {
+        if (isVadModelReady()) return@withContext
+        val target = getVadModelFile()
+        try {
+            target.parentFile?.mkdirs()
+            Log.i(TAG, "VAD: downloading")
+            downloadToFile(client, VAD_MODEL_URL, target)
+            Log.i(TAG, "VAD: ready (${target.length()} bytes)")
+        } catch (e: Exception) {
+            Log.e(TAG, "VAD: download failed", e)
+            throw e
+        }
+    }
+
+    fun getSenseVoiceDir(): File = File(context.filesDir, SENSE_VOICE_DIR)
+
+    fun isSenseVoiceReady(): Boolean {
+        val dir = getSenseVoiceDir()
+        return dir.exists() && SENSE_VOICE_FILES.all { File(dir, it.name).exists() }
+    }
+
+    suspend fun ensureSenseVoiceAvailable() = withContext(Dispatchers.IO) {
+        if (isSenseVoiceReady()) return@withContext
+        val dir = getSenseVoiceDir()
+        dir.mkdirs()
+        for (file in SENSE_VOICE_FILES) {
+            val target = File(dir, file.name)
+            if (target.exists() && target.length() > 0) continue
+            try {
+                Log.i(TAG, "SenseVoice: downloading ${file.name}")
+                downloadToFile(client, "$SENSE_VOICE_BASE_URL/${file.name}", target)
+            } catch (e: Exception) {
+                Log.e(TAG, "SenseVoice: download failed for ${file.name}", e)
+                throw e
+            }
+        }
+        Log.i(TAG, "SenseVoice: ready in ${dir.absolutePath}")
     }
 
 

@@ -15,19 +15,28 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.instantvoicetranslate.data.TranslationUiState
 import com.example.instantvoicetranslate.ui.screens.MainScreen
 import com.example.instantvoicetranslate.ui.screens.SettingsScreen
 import com.example.instantvoicetranslate.ui.theme.InstantVoiceTranslateTheme
 import com.example.instantvoicetranslate.ui.viewmodel.MainViewModel
 import com.example.instantvoicetranslate.ui.viewmodel.SettingsViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {
 
+    @Inject
+    lateinit var uiState: TranslationUiState
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* results handled in UI */ }
+    ) { results ->
+        if (results[Manifest.permission.RECORD_AUDIO] == false) {
+            uiState.setError(getString(R.string.error_record_audio_denied))
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,6 +73,9 @@ class MainActivity : AppCompatActivity() {
         val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
         val needed = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED

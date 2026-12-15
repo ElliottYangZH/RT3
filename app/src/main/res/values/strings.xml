@@ -81,4 +81,18 @@
     <string name="notification_action_stop">Stop</string>
     <string name="notification_source_microphone">Microphone</string>
     <string name="notification_source_system_audio">System audio</string>
+    <!-- Input routing -->
+    <string name="input_mode_phone">Phone microphone</string>
+    <string name="input_mode_headset">Headset microphone</string>
+    <string name="route_state_idle">Route not started</string>
+    <string name="caption_mode_live">Live + translated</string>
+    <string name="caption_mode_phrase">Phrase only</string>
+    <string name="route_state_verifying">Verifying route</string>
+    <string name="route_state_phone_active">Phone microphone active</string>
+    <string name="route_state_headset_active">Headset microphone active</string>
+    <string name="route_state_route_lost">Headset route lost</string>
+    <string name="route_state_unavailable">Route unavailable</string>
+    <string name="action_retry_headset">Retry headset</string>
+    <string name="action_switch_to_phone">Switch to phone microphone</string>
+    <string name="error_record_audio_denied">Microphone permission denied</string>
 </resources>

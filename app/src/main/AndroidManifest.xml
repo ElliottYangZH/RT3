@@ -5,6 +5,10 @@
     <!-- Audio recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Input routing -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
     <!-- Foreground service -->
     <!--suppress AndroidDomInspection - typed service permissions declared below -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:ignore="ForegroundServicesPolicy"/>

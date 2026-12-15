@@ -1,12 +1,19 @@
 package com.example.instantvoicetranslate.ui.viewmodel
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.instantvoicetranslate.asr.CaptionMode
 import com.example.instantvoicetranslate.asr.SpeechRecognizer
 import com.example.instantvoicetranslate.audio.AudioCaptureManager
+import com.example.instantvoicetranslate.audio.CaptureGap
+import com.example.instantvoicetranslate.audio.InputMode
+import com.example.instantvoicetranslate.audio.RouteState
 import com.example.instantvoicetranslate.data.AppSettings
 import com.example.instantvoicetranslate.data.ModelDownloader
 import com.example.instantvoicetranslate.data.ModelStatus
@@ -52,10 +59,15 @@ class MainViewModel @Inject constructor(
 
     val isStarting: StateFlow<Boolean> = translationUiState.isStarting
     val isRunning: StateFlow<Boolean> = translationUiState.isRunning
+    val isPaused: StateFlow<Boolean> = translationUiState.isPaused
     val partialText: StateFlow<String> = translationUiState.partialText
     val originalText: StateFlow<String> = translationUiState.originalText
     val translatedText: StateFlow<String> = translationUiState.translatedText
     val error: StateFlow<String?> = translationUiState.error
+    val routeState: StateFlow<RouteState> = translationUiState.routeState
+    val inputMode: StateFlow<InputMode> = translationUiState.inputMode
+    val interruption: StateFlow<String?> = translationUiState.interruption
+    val gaps: StateFlow<List<CaptureGap>> = translationUiState.gaps
     val modelStatus: StateFlow<ModelStatus> = modelDownloader.status
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
@@ -65,26 +77,15 @@ class MainViewModel @Inject constructor(
         preloadPipelineComponents()
     }
 
-    /**
-     * Eagerly download ALL models (ASR + punctuation), load them into the
-     * recognizer, and initialize the TTS engine -- all in the background.
-     * The record button (FAB) only appears when status reaches ModelStatus.Ready,
-     * which happens AFTER every step completes.
-     *
-     * Punctuation model is downloaded in PARALLEL with the ASR model to save time.
-     */
     private fun preloadPipelineComponents() {
         viewModelScope.launch {
             val currentSettings = settingsRepository.settings.first()
             val srcLang = currentSettings.sourceLanguage
 
-            // If model files are already cached, show "Initializing" instead of
-            // "Not Downloaded" to avoid a confusing flash of the download card.
             if (modelDownloader.isModelReady(srcLang)) {
                 modelDownloader.updateStatus(ModelStatus.Initializing("Loading speech model..."))
             }
 
-            // 1a. Start punctuation model download in parallel (no dependency on ASR)
             val loadPunct = srcLang == "en"
             val punctJob = if (loadPunct) {
                 async {
@@ -96,9 +97,6 @@ class MainViewModel @Inject constructor(
                 }
             } else null
 
-            // 1b. Ensure ASR model files are downloaded
-            // ensureModelAvailable() sets status to Ready internally after download,
-            // but we override it below -- the FAB must NOT appear yet.
             modelDownloader.ensureModelAvailable(srcLang)
             if (!modelDownloader.isModelReady(srcLang)) {
                 Log.w(TAG, "ASR model for '$srcLang' not ready after ensureModelAvailable")
@@ -106,7 +104,6 @@ class MainViewModel @Inject constructor(
                 return@launch
             }
 
-            // 2. Pre-initialize ASR recognizer (loads ONNX model into memory)
             modelDownloader.updateStatus(ModelStatus.Initializing("Loading speech model..."))
 
             if (!speechRecognizer.isReady.value || speechRecognizer.currentLanguage.value != srcLang) {
@@ -128,7 +125,6 @@ class MainViewModel @Inject constructor(
                 }
             }
 
-            // 3. Wait for punctuation download (started in parallel) and initialize
             if (loadPunct) {
                 modelDownloader.updateStatus(ModelStatus.Initializing("Loading punctuation model..."))
                 try {
@@ -144,7 +140,6 @@ class MainViewModel @Inject constructor(
                 }
             }
 
-            // 4. Pre-initialize TTS engine
             modelDownloader.updateStatus(ModelStatus.Initializing("Starting TTS engine..."))
             val ttsLocale = Locale.forLanguageTag(currentSettings.targetLanguage)
             if (!ttsEngine.isInitialized.value) {
@@ -152,7 +147,6 @@ class MainViewModel @Inject constructor(
                 ttsEngine.initialize(ttsLocale)
             }
 
-            // 5. If offline mode is enabled and NLLB model is downloaded, pre-load it
             if (currentSettings.offlineMode && nllbModelManager.isModelReady()) {
                 modelDownloader.updateStatus(ModelStatus.Initializing("Loading offline translation model..."))
                 try {
@@ -161,14 +155,10 @@ class MainViewModel @Inject constructor(
                     }
                     Log.i(TAG, "NLLB translator pre-loaded for offline mode")
                 } catch (e: Throwable) {
-                    // Catch Throwable (not just Exception) because UnsatisfiedLinkError
-                    // is an Error, not an Exception, and can occur if ONNX Runtime
-                    // native libraries are incompatible.
                     Log.e(TAG, "Failed to pre-load NLLB translator", e)
                 }
             }
 
-            // ALL components ready -- NOW the FAB can appear
             modelDownloader.updateStatus(ModelStatus.Ready)
             Log.i(TAG, "Pipeline fully initialized for '$srcLang'")
         }
@@ -181,7 +171,17 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    private fun hasRecordPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            application,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
     fun startTranslation() {
+        if (!hasRecordPermission()) {
+            translationUiState.setError("Microphone permission is required")
+            return
+        }
         translationUiState.setStarting(true)
         launchStartingTimeout()
         val intent = Intent(application, TranslationService::class.java).apply {
@@ -190,8 +190,17 @@ class MainViewModel @Inject constructor(
                 TranslationService.EXTRA_AUDIO_SOURCE,
                 settings.value.audioSource.name
             )
+            putExtra(
+                TranslationService.EXTRA_INPUT_MODE,
+                settings.value.inputMode.name
+            )
         }
-        application.startForegroundService(intent)
+        try {
+            application.startForegroundService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start the capture service", e)
+            translationUiState.setError("Could not start capture: ${e.message}")
+        }
     }
 
     /**
@@ -206,16 +215,21 @@ class MainViewModel @Inject constructor(
         val intent = Intent(application, TranslationService::class.java).apply {
             action = TranslationService.ACTION_START
             putExtra(TranslationService.EXTRA_AUDIO_SOURCE, AudioCaptureManager.Source.SYSTEM_AUDIO.name)
+            putExtra(
+                TranslationService.EXTRA_INPUT_MODE,
+                settings.value.inputMode.name
+            )
             putExtra(TranslationService.EXTRA_PROJECTION_RESULT_CODE, resultCode)
             putExtra(TranslationService.EXTRA_PROJECTION_DATA, data)
         }
-        application.startForegroundService(intent)
+        try {
+            application.startForegroundService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start the capture service", e)
+            translationUiState.setError("Could not start capture: ${e.message}")
+        }
     }
 
-    /**
-     * Safety net: if the pipeline never reaches running state within the timeout,
-     * clear isStarting to unblock the FAB.
-     */
     private fun launchStartingTimeout() {
         viewModelScope.launch {
             delay(STARTING_TIMEOUT_MS)
@@ -230,12 +244,60 @@ class MainViewModel @Inject constructor(
         val intent = Intent(application, TranslationService::class.java).apply {
             action = TranslationService.ACTION_STOP
         }
-        application.startService(intent)
+        try {
+            application.startService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to deliver Stop to the capture service", e)
+        }
     }
 
     fun updateAudioSource(source: AudioCaptureManager.Source) {
         viewModelScope.launch {
             settingsRepository.updateAudioSource(source)
+        }
+    }
+
+    /**
+     * User-initiated microphone input selection. Persisted, and applied to a
+     * running session through an explicit service command - never silently.
+     */
+    fun updateInputMode(mode: InputMode) {
+        viewModelScope.launch {
+            settingsRepository.updateInputMode(mode)
+        }
+        translationUiState.setInputMode(mode)
+        if (translationUiState.isRunning.value) {
+            val intent = Intent(application, TranslationService::class.java).apply {
+                action = TranslationService.ACTION_SET_INPUT_MODE
+                putExtra(TranslationService.EXTRA_INPUT_MODE, mode.name)
+            }
+            try {
+                application.startService(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to deliver input mode change", e)
+            }
+        }
+    }
+
+    /**
+     * Caption mode is applied at session start; changing it while a session is
+     * running does not swap engines mid-session.
+     */
+    fun updateCaptionMode(mode: CaptionMode) {
+        viewModelScope.launch {
+            settingsRepository.updateCaptionMode(mode)
+        }
+    }
+
+    fun retryRoute() {
+        if (!translationUiState.isRunning.value) return
+        val intent = Intent(application, TranslationService::class.java).apply {
+            action = TranslationService.ACTION_RETRY_ROUTE
+        }
+        try {
+            application.startService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to deliver route retry", e)
         }
     }
 

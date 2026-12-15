@@ -5,19 +5,34 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.example.instantvoicetranslate.InstantVoiceTranslateApp
 import com.example.instantvoicetranslate.MainActivity
 import com.example.instantvoicetranslate.R
-import com.example.instantvoicetranslate.InstantVoiceTranslateApp
+import com.example.instantvoicetranslate.asr.CaptionMode
+import com.example.instantvoicetranslate.asr.PhraseSegmenter
+import com.example.instantvoicetranslate.asr.SegmentEvent
+import com.example.instantvoicetranslate.asr.SegmentFinal
+import com.example.instantvoicetranslate.asr.SenseVoiceRecognizer
+import com.example.instantvoicetranslate.asr.SherpaOnnxRecognizer
+import com.example.instantvoicetranslate.asr.SherpaVadBackend
 import com.example.instantvoicetranslate.asr.SpeechRecognizer
 import com.example.instantvoicetranslate.audio.AudioCaptureManager
 import com.example.instantvoicetranslate.audio.AudioDiagnostics
+import com.example.instantvoicetranslate.audio.CaptureGap
+import com.example.instantvoicetranslate.audio.InputMode
+import com.example.instantvoicetranslate.audio.RouteState
 import com.example.instantvoicetranslate.data.ModelDownloader
 import com.example.instantvoicetranslate.data.SettingsRepository
+import com.example.instantvoicetranslate.data.TranslationStatus
 import com.example.instantvoicetranslate.data.TranslationUiState
 import com.example.instantvoicetranslate.translation.NllbTranslator
 import com.example.instantvoicetranslate.translation.TextTranslator
@@ -30,8 +45,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.time.OffsetDateTime
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -46,16 +65,27 @@ class TranslationService : Service() {
         const val ACTION_STOP = "com.example.instantvoicetranslate.STOP"
         const val ACTION_PAUSE = "com.example.instantvoicetranslate.PAUSE"
         const val ACTION_RESUME = "com.example.instantvoicetranslate.RESUME"
+        const val ACTION_SET_INPUT_MODE = "com.example.instantvoicetranslate.SET_INPUT_MODE"
+        const val ACTION_RETRY_ROUTE = "com.example.instantvoicetranslate.RETRY_ROUTE"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
+        const val EXTRA_INPUT_MODE = "input_mode"
         const val EXTRA_PROJECTION_RESULT_CODE = "projection_result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
         private const val NOTIFICATION_ID = 1
-        /** Maximum number of concurrent translation requests. */
         private const val MAX_CONCURRENT_TRANSLATIONS = 3
+        private const val WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1000L
+
+        /** Maximum phrase duration before the VAD forces an endpoint. */
+        private const val MAX_SPEECH_SECONDS = 12f
+
+        /** Bounded interval allowed for in-flight translations on Stop. */
+        private const val TRANSLATION_DRAIN_MS = 2_000L
     }
 
     @Inject lateinit var audioCaptureManager: AudioCaptureManager
-    @Inject lateinit var speechRecognizer: SpeechRecognizer
+    @Inject lateinit var streamingRecognizer: SherpaOnnxRecognizer
+    @Inject lateinit var senseVoiceRecognizer: SenseVoiceRecognizer
+    @Inject lateinit var vadBackend: SherpaVadBackend
     @Inject lateinit var translator: TextTranslator
     @Inject lateinit var nllbTranslator: NllbTranslator
     @Inject lateinit var ttsEngine: TtsEngine
@@ -64,59 +94,100 @@ class TranslationService : Service() {
     @Inject lateinit var modelDownloader: ModelDownloader
 
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    /** Serializes JNI access to the VAD and the active recognizer. */
+    private val jniDispatcher = Dispatchers.Default.limitedParallelism(1)
+
     private var pipelineJob: Job? = null
+    private var shutdownJob: Job? = null
+
+    /** Invalidates work started by a previous session. */
+    private val sessionGeneration = AtomicLong(0)
+
+    @Volatile
     private var isPaused = false
+
+    @Volatile
+    private var stopping = false
+
     private var currentAudioSource = AudioCaptureManager.Source.MICROPHONE
+    private var currentInputMode = InputMode.PHONE_MICROPHONE
+    private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    /**
-     * Monotonically increasing segment counter.
-     * Used to ensure translations are sent to TTS in the correct order
-     * even when translated in parallel.
-     */
+    private var segmenter: PhraseSegmenter? = null
+    private var activeEngine: SpeechRecognizer? = null
+    private var activeTranslator: TextTranslator? = null
+    private var sessionSourceLanguage: String = ""
+    private var sessionTargetLanguage: String = ""
+    private var autoSpeak: Boolean = true
+    private var translationSemaphore = Semaphore(MAX_CONCURRENT_TRANSLATIONS)
+
     private val segmentCounter = AtomicLong(0)
-
-    /**
-     * Ordered delivery buffer for TTS.
-     *
-     * Translations complete out-of-order (parallel HTTP), but TTS must
-     * receive them sequentially. Completed translations are stored here
-     * keyed by their sequence number. A flush routine sends all
-     * consecutive ready segments to TTS starting from [nextTtsSeqNum].
-     */
     private val translationBuffer = ConcurrentHashMap<Long, String>()
     private val nextTtsSeqNum = AtomicLong(0)
     private val ttsFlushLock = Any()
+    private val inFlightTranslations = ConcurrentHashMap<Long, Job>()
 
-    /** Last translated segment, used as context for the next translation. */
     @Volatile
     private var lastTranslatedSegment: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // Restarted by the system without an intent: never resurrect capture
+            // without startForeground().
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_START -> {
-                val sourceName = intent.getStringExtra(EXTRA_AUDIO_SOURCE)
-                currentAudioSource = try {
-                    AudioCaptureManager.Source.valueOf(sourceName ?: "MICROPHONE")
-                } catch (_: Exception) {
-                    AudioCaptureManager.Source.MICROPHONE
-                }
+                currentAudioSource = parseSource(intent)
+                currentInputMode = parseInputMode(intent)
                 startPipeline(intent)
             }
             ACTION_STOP -> stopPipeline()
             ACTION_PAUSE -> pausePipeline()
             ACTION_RESUME -> resumePipeline()
+            ACTION_SET_INPUT_MODE -> {
+                val mode = parseInputMode(intent)
+                currentInputMode = mode
+                uiState.setInputMode(mode)
+                if (audioCaptureManager.isCapturing.value) {
+                    audioCaptureManager.switchInputMode(mode)
+                }
+            }
+            ACTION_RETRY_ROUTE -> {
+                if (audioCaptureManager.isCapturing.value) {
+                    audioCaptureManager.retryRoute()
+                }
+            }
         }
         return START_STICKY
     }
 
+    private fun parseSource(intent: Intent): AudioCaptureManager.Source = try {
+        AudioCaptureManager.Source.valueOf(
+            intent.getStringExtra(EXTRA_AUDIO_SOURCE) ?: "MICROPHONE"
+        )
+    } catch (_: Exception) {
+        AudioCaptureManager.Source.MICROPHONE
+    }
+
+    private fun parseInputMode(intent: Intent): InputMode = try {
+        InputMode.valueOf(intent.getStringExtra(EXTRA_INPUT_MODE) ?: "PHONE_MICROPHONE")
+    } catch (_: Exception) {
+        InputMode.PHONE_MICROPHONE
+    }
+
     private fun startPipeline(intent: Intent) {
+        stopping = false
         startForegroundNotification()
+        acquireWakeLock()
 
         if (currentAudioSource == AudioCaptureManager.Source.SYSTEM_AUDIO) {
-            // IMPORTANT: Activity.RESULT_OK == -1, so we must NOT use -1 as the
-            // default/sentinel value for getIntExtra(). Use Int.MIN_VALUE instead.
             val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Int.MIN_VALUE)
             @Suppress("DEPRECATION")
             val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -124,94 +195,123 @@ class TranslationService : Service() {
             } else {
                 intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
             }
-            Log.d(TAG, "MediaProjection consent: resultCode=$resultCode, data=${data != null}")
             if (resultCode != Activity.RESULT_OK || data == null) {
-                Log.e(TAG, "Missing or denied MediaProjection consent: resultCode=$resultCode, hasData=${data != null}")
                 uiState.setError("System audio: permission not granted")
                 stopPipeline()
                 return
             }
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val projection = try {
+            val created = try {
                 projectionManager.getMediaProjection(resultCode, data)
             } catch (e: Exception) {
                 Log.e(TAG, "getMediaProjection() threw an exception", e)
                 null
             }
-            if (projection == null) {
-                Log.e(TAG, "Failed to create MediaProjection")
+            if (created == null) {
                 uiState.setError("System audio: failed to start capture")
                 stopPipeline()
                 return
             }
-            // Register callback to handle projection being revoked by the system
-            projection.registerCallback(object : android.media.projection.MediaProjection.Callback() {
+            val callback = object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.i(TAG, "MediaProjection stopped by system")
+                    uiState.setInterruption("System audio capture was revoked")
                     stopPipeline()
                 }
-            }, android.os.Handler(mainLooper))
-            audioCaptureManager.setMediaProjection(projection)
+            }
+            created.registerCallback(callback, Handler(mainLooper))
+            projection = created
+            projectionCallback = callback
+            audioCaptureManager.setMediaProjection(created)
         }
 
-        // Reset ordering state and clear previous results for this session
         segmentCounter.set(0)
         translationBuffer.clear()
         nextTtsSeqNum.set(0)
         lastTranslatedSegment = null
-        uiState.clearTexts()
+        isPaused = false
+        inFlightTranslations.clear()
+        translationSemaphore = Semaphore(MAX_CONCURRENT_TRANSLATIONS)
+        uiState.setInputMode(currentInputMode)
+        uiState.setPaused(false)
         uiState.setError(null)
 
         pipelineJob?.cancel()
         pipelineJob = serviceScope.launch {
+            val generation = sessionGeneration.incrementAndGet()
             try {
                 val settings = settingsRepository.settings.first()
-
-                // Ensure model for source language is ready
+                val captionMode = settings.captionMode
                 val srcLang = settings.sourceLanguage
-                if (!modelDownloader.isModelReady(srcLang)) {
-                    Log.i(TAG, "Model for '$srcLang' not ready, downloading...")
-                    modelDownloader.ensureModelAvailable(srcLang)
-                    if (!modelDownloader.isModelReady(srcLang)) {
-                        uiState.setError("Model for $srcLang not downloaded")
-                        stopSelf()
+                val tgtLang = settings.targetLanguage
+                sessionSourceLanguage = srcLang
+                sessionTargetLanguage = tgtLang
+                autoSpeak = settings.autoSpeak
+
+                uiState.startSession(OffsetDateTime.now(), tgtLang, captionMode)
+
+                // Boundary owner: Silero VAD, required in both caption modes.
+                if (!modelDownloader.isVadModelReady()) {
+                    modelDownloader.ensureVadModelAvailable()
+                }
+                if (!modelDownloader.isVadModelReady()) {
+                    uiState.setError("Voice activity model not available")
+                    stopPipeline()
+                    return@launch
+                }
+
+                val engine: SpeechRecognizer = if (captionMode == CaptionMode.PHRASE_ONLY) {
+                    if (!modelDownloader.isSenseVoiceReady()) {
+                        modelDownloader.ensureSenseVoiceAvailable()
+                    }
+                    if (!modelDownloader.isSenseVoiceReady()) {
+                        uiState.setError("SenseVoice model not available")
+                        stopPipeline()
                         return@launch
                     }
-                }
-
-                // Initialize recognizer if needed, or reinitialize if language changed
-                val needsInit = !speechRecognizer.isReady.value ||
-                        speechRecognizer.currentLanguage.value != srcLang
-                if (needsInit) {
-                    if (speechRecognizer.isReady.value) {
-                        speechRecognizer.release()
-                    }
-                    speechRecognizer.initialize(
-                        modelDownloader.getModelDir(srcLang).absolutePath,
-                        srcLang
+                    senseVoiceRecognizer.initialize(
+                        modelDownloader.getSenseVoiceDir().absolutePath,
+                        "auto"
                     )
-                    // Initialize punctuation model if available
-                    if (srcLang == "en" && modelDownloader.isPunctModelReady()) {
-                        speechRecognizer.initializePunctuation(
-                            modelDownloader.getPunctModelDir().absolutePath
-                        )
+                    senseVoiceRecognizer
+                } else {
+                    if (!modelDownloader.isModelReady(srcLang)) {
+                        modelDownloader.ensureModelAvailable(srcLang)
                     }
+                    if (!modelDownloader.isModelReady(srcLang)) {
+                        uiState.setError("Model for $srcLang not downloaded")
+                        stopPipeline()
+                        return@launch
+                    }
+                    if (!streamingRecognizer.isReady.value ||
+                        streamingRecognizer.currentLanguage.value != srcLang
+                    ) {
+                        if (streamingRecognizer.isReady.value) {
+                            streamingRecognizer.release()
+                        }
+                        streamingRecognizer.initialize(
+                            modelDownloader.getModelDir(srcLang).absolutePath,
+                            srcLang
+                        )
+                        if (srcLang == "en" && modelDownloader.isPunctModelReady()) {
+                            streamingRecognizer.initializePunctuation(
+                                modelDownloader.getPunctModelDir().absolutePath
+                            )
+                        }
+                    }
+                    streamingRecognizer
                 }
+                activeEngine = engine
 
-                // Select translator based on offline mode
-                val activeTranslator: TextTranslator = if (settings.offlineMode) {
+                val selectedTranslator: TextTranslator = if (settings.offlineMode) {
                     try {
                         if (!nllbTranslator.isInitialized) {
                             nllbTranslator.initialize()
                         }
                         nllbTranslator
                     } catch (e: Throwable) {
-                        // UnsatisfiedLinkError is an Error, not Exception.
-                        // Do NOT fall back to online translator — user explicitly
-                        // chose offline mode, so failing with a clear error is
-                        // better than silently using an online service.
-                        Log.e(TAG, "NLLB init failed, cannot proceed in offline mode", e)
+                        Log.e(TAG, "Offline translator init failed", e)
                         uiState.setError("Offline translation unavailable: ${e.message}")
                         stopPipeline()
                         return@launch
@@ -219,94 +319,150 @@ class TranslationService : Service() {
                 } else {
                     translator
                 }
+                activeTranslator = selectedTranslator
 
-                // Initialize TTS
-                val ttsLocale = Locale.forLanguageTag(settings.targetLanguage)
+                val ttsLocale = Locale.forLanguageTag(tgtLang)
                 ttsEngine.initialize(ttsLocale)
                 ttsEngine.setSpeechRate(settings.ttsSpeed)
                 ttsEngine.setPitch(settings.ttsPitch)
                 ttsEngine.setVolume(settings.ttsVolume)
                 ttsEngine.setDuckingEnabled(settings.duckAudio)
 
+                vadBackend.open(modelDownloader.getVadModelFile().absolutePath, MAX_SPEECH_SECONDS)
+                val seg = PhraseSegmenter(vadBackend)
+                segmenter = seg
+                var lastEpoch = audioCaptureManager.captureEpoch.value
+                seg.start(lastEpoch)
+
                 uiState.setRunning(true)
                 uiState.setError(null)
 
-                // Start audio capture using the source passed via intent
-                val rawAudioFlow = audioCaptureManager.startCapture(currentAudioSource)
+                launch {
+                    engine.drafts.collect { draft ->
+                        if (generation == sessionGeneration.get()) {
+                            uiState.updateDraft(draft.segmentId, draft.text)
+                        }
+                    }
+                }
+                launch {
+                    audioCaptureManager.gaps.collect { gap ->
+                        if (generation != sessionGeneration.get()) return@collect
+                        seg.noteGap(gap)
+                        uiState.addGap(gap)
+                    }
+                }
+                launch {
+                    audioCaptureManager.routeState.collect { state ->
+                        if (generation == sessionGeneration.get()) uiState.setRouteState(state)
+                    }
+                }
+                launch {
+                    audioCaptureManager.interruption.collect { message ->
+                        if (generation == sessionGeneration.get()) uiState.setInterruption(message)
+                    }
+                }
+                launch {
+                    audioCaptureManager.captureEpoch.collect { epoch ->
+                        if (generation != sessionGeneration.get()) return@collect
+                        if (epoch == lastEpoch) return@collect
+                        lastEpoch = epoch
+                        // Never merge speech across an input change.
+                        engine.abortOpenSegment()
+                        val events = withContext(jniDispatcher) { seg.reset(epoch) }
+                        for (event in events) {
+                            if (event is SegmentEvent.Ended) {
+                                uiState.closeSegmentBounds(
+                                    event.segmentId,
+                                    event.startOffsetMs,
+                                    event.endOffsetMs
+                                )
+                                uiState.failSegment(event.segmentId, "input route changed")
+                            }
+                        }
+                    }
+                }
 
-                // Filter out audio while TTS is speaking to prevent feedback loop
+                val rawAudioFlow = audioCaptureManager.startCapture(currentAudioSource, currentInputMode)
                 val audioFlow = if (settings.muteMicDuringTts) {
                     rawAudioFlow.filter { !ttsEngine.isSpeaking.value }
                 } else {
                     rawAudioFlow
                 }
 
-                // Attach audio diagnostics if enabled in settings.
-                // Recordings saved to: /sdcard/Android/data/<pkg>/files/audio_diag/
                 audioCaptureManager.diagnostics = if (settings.audioDiagnostics) {
                     AudioDiagnostics(this@TranslationService, settings.diagOutputDir)
                 } else {
                     null
                 }
 
-                // Start recognition (energy-based silence detection inside recognizer)
-                speechRecognizer.startRecognition(audioFlow)
+                val sessionStartMs = SystemClock.elapsedRealtime()
+                var pausedSinceMs = 0L
 
-                // Collect partial results -> UI
-                launch {
-                    speechRecognizer.partialText.collect { text ->
-                        uiState.updatePartial(text)
+                audioFlow.collect { chunk ->
+                    if (generation != sessionGeneration.get() || stopping) return@collect
+                    if (isPaused) {
+                        if (pausedSinceMs == 0L) {
+                            pausedSinceMs = SystemClock.elapsedRealtime()
+                        }
+                        return@collect
                     }
-                }
+                    if (pausedSinceMs != 0L) {
+                        val now = SystemClock.elapsedRealtime()
+                        val gap = CaptureGap(
+                            reason = "paused",
+                            startOffsetMs = pausedSinceMs - sessionStartMs,
+                            durationMs = now - pausedSinceMs,
+                            epoch = audioCaptureManager.captureEpoch.value
+                        )
+                        seg.noteGap(gap)
+                        uiState.addGap(gap)
+                        pausedSinceMs = 0L
+                    }
 
-                // Collect final segments -> translate in PARALLEL -> TTS -> UI
-                // Each segment gets its own coroutine for translation,
-                // so a slow network call does not block subsequent segments.
-                launch {
-                    // Limit concurrent HTTP translation requests
-                    val translationSemaphore = Semaphore(MAX_CONCURRENT_TRANSLATIONS)
-
-                    speechRecognizer.recognizedSegments.collect { segment ->
-                        if (isPaused) return@collect
-
-                        // Assign a monotonic sequence number to preserve ordering
-                        val seqNum = segmentCounter.getAndIncrement()
-
-                        // Show original text immediately (no waiting for translation)
-                        uiState.updateOriginal(segment)
-
-                        val srcLang = settings.sourceLanguage
-                        val tgtLang = settings.targetLanguage
-
-                        // Capture context snapshot before launching parallel coroutine
-                        val contextSegment = lastTranslatedSegment
-
-                        // Launch translation in a separate coroutine (parallel)
-                        launch {
-                            translationSemaphore.acquire()
-                            try {
-                                val result = activeTranslator.translate(
-                                    segment, srcLang, tgtLang, contextSegment
-                                )
-                                result.onSuccess { translated ->
-                                    lastTranslatedSegment = translated
-                                    uiState.updateTranslated(translated)
-                                    if (settings.autoSpeak) {
-                                        // Buffer translation and flush in order.
-                                        // Parallel translations finish out-of-order,
-                                        // but TTS must receive them sequentially.
-                                        translationBuffer[seqNum] = translated
-                                        flushTtsBuffer()
-                                    }
-                                }.onFailure { error ->
-                                    Log.e(TAG, "Translation failed for segment #$seqNum", error)
-                                    uiState.setError("Translation failed: ${error.message}")
+                    withContext(jniDispatcher) {
+                        val events = seg.accept(chunk)
+                        for (event in events) {
+                            when (event) {
+                                is SegmentEvent.Started -> {
+                                    uiState.openSegment(
+                                        event.segmentId,
+                                        event.epoch,
+                                        event.startOffsetMs,
+                                        sessionSourceLanguage,
+                                        sessionTargetLanguage
+                                    )
+                                    engine.onSegmentStarted(event.segmentId, event.epoch)
                                 }
-                            } finally {
-                                translationSemaphore.release()
+
+                                is SegmentEvent.Audio ->
+                                    engine.onSegmentAudio(event.segmentId, event.samples)
+
+                                is SegmentEvent.Ended -> {
+                                    uiState.closeSegmentBounds(
+                                        event.segmentId,
+                                        event.startOffsetMs,
+                                        event.endOffsetMs
+                                    )
+                                    val final = engine.onSegmentEnded(event.segmentId, event.epoch)
+                                    if (final != null) {
+                                        uiState.commitFinal(
+                                            final.segmentId,
+                                            final.text,
+                                            final.detectedLanguage,
+                                            sessionTargetLanguage
+                                        )
+                                        startTranslation(final, selectedTranslator, generation)
+                                    } else {
+                                        uiState.failSegment(event.segmentId, "no speech recognized")
+                                    }
+                                }
                             }
                         }
                     }
+                }
+
+                if (!stopping && generation == sessionGeneration.get()) {
+                    uiState.setInterruption("Audio capture stopped unexpectedly")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Pipeline error", e)
@@ -316,13 +472,54 @@ class TranslationService : Service() {
         }
     }
 
-    /**
-     * Send all consecutive ready translations to TTS in order.
-     *
-     * Example: if nextTtsSeqNum=0 and buffer has {0→"a", 2→"c"},
-     * this sends "a" to TTS, advances to 1, then stops (1 not ready yet).
-     * When segment 1 arrives later, it sends "b" then "c" in one flush.
-     */
+    private fun startTranslation(
+        final: SegmentFinal,
+        engineTranslator: TextTranslator,
+        generation: Long
+    ) {
+        val segment = uiState.segments.value.firstOrNull { it.segmentId == final.segmentId } ?: return
+        val effectiveSource = final.detectedLanguage ?: sessionSourceLanguage
+        val target = segment.targetLanguage
+
+        if (effectiveSource == target) {
+            uiState.setTranslation(final.segmentId, TranslationStatus.SAME_AS_TARGET, null)
+            return
+        }
+
+        uiState.setTranslation(final.segmentId, TranslationStatus.IN_PROGRESS, null)
+        val seqNum = segmentCounter.getAndIncrement()
+        val contextSegment = lastTranslatedSegment
+
+        val job = serviceScope.launch {
+            translationSemaphore.acquire()
+            try {
+                if (generation != sessionGeneration.get()) return@launch
+                val result = engineTranslator.translate(
+                    final.text,
+                    effectiveSource,
+                    target,
+                    contextSegment
+                )
+                if (generation != sessionGeneration.get()) return@launch
+                result.onSuccess { translated ->
+                    lastTranslatedSegment = translated
+                    uiState.setTranslation(final.segmentId, TranslationStatus.DONE, translated)
+                    if (autoSpeak) {
+                        translationBuffer[seqNum] = translated
+                        flushTtsBuffer()
+                    }
+                }.onFailure { error ->
+                    Log.e(TAG, "Translation failed for segment ${final.segmentId}", error)
+                    uiState.setTranslation(final.segmentId, TranslationStatus.FAILED, null)
+                }
+            } finally {
+                translationSemaphore.release()
+                inFlightTranslations.remove(final.segmentId)
+            }
+        }
+        inFlightTranslations[final.segmentId] = job
+    }
+
     private fun flushTtsBuffer() {
         synchronized(ttsFlushLock) {
             while (true) {
@@ -334,29 +531,122 @@ class TranslationService : Service() {
         }
     }
 
+    /**
+     * Ordered shutdown: cease capture, finalize buffered speech, allow a bounded
+     * translation interval, then release shared native objects.
+     */
     private fun stopPipeline() {
-        pipelineJob?.cancel()
-        pipelineJob = null
-        speechRecognizer.stopRecognition()
-        audioCaptureManager.stopCapture()
+        if (stopping) return
+        stopping = true
+        shutdownJob?.cancel()
+        shutdownJob = serviceScope.launch {
+            try {
+                audioCaptureManager.stopCapture()
+                pipelineJob?.cancel()
+                pipelineJob = null
+
+                val seg = segmenter
+                val engine = activeEngine
+                if (seg != null && engine != null) {
+                    val events = withContext(jniDispatcher) { seg.flush() }
+                    for (event in events) {
+                        if (event is SegmentEvent.Ended) {
+                            uiState.closeSegmentBounds(
+                                event.segmentId,
+                                event.startOffsetMs,
+                                event.endOffsetMs
+                            )
+                            val final = engine.onSegmentEnded(event.segmentId, event.epoch)
+                            if (final != null) {
+                                uiState.commitFinal(
+                                    final.segmentId,
+                                    final.text,
+                                    final.detectedLanguage,
+                                    sessionTargetLanguage
+                                )
+                            } else {
+                                uiState.failSegment(event.segmentId, "no speech recognized")
+                            }
+                        }
+                    }
+                }
+
+                withTimeoutOrNull(TRANSLATION_DRAIN_MS) {
+                    inFlightTranslations.values.toList().joinAll()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Shutdown error", e)
+            } finally {
+                cleanup()
+            }
+        }
+    }
+
+    private fun cleanup() {
+        activeEngine?.abortOpenSegment()
+        activeEngine = null
+        activeTranslator = null
+        vadBackend.release()
+        segmenter = null
+        projectionCallback?.let { callback ->
+            try {
+                projection?.unregisterCallback(callback)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to unregister MediaProjection callback", e)
+            }
+        }
+        projectionCallback = null
+        projection = null
         audioCaptureManager.releaseMediaProjection()
         audioCaptureManager.diagnostics = null
         ttsEngine.stop()
         translationBuffer.clear()
+        inFlightTranslations.clear()
+        releaseWakeLock()
+        isPaused = false
+        uiState.setPaused(false)
         uiState.setRunning(false)
+        uiState.setRouteState(RouteState.IDLE)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun pausePipeline() {
+        if (stopping) return
         isPaused = true
+        uiState.setPaused(true)
         ttsEngine.stop()
         updateNotification(paused = true)
     }
 
     private fun resumePipeline() {
+        if (stopping) return
         isPaused = false
+        uiState.setPaused(false)
         updateNotification(paused = false)
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = powerManager
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "InstantVoiceTranslate:capture")
+            .apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock
+        wakeLock = null
+        if (lock != null && lock.isHeld) {
+            try {
+                lock.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to release wake lock", e)
+            }
+        }
     }
 
     private fun startForegroundNotification() {
@@ -372,7 +662,6 @@ class TranslationService : Service() {
             }
             startForeground(NOTIFICATION_ID, notification, serviceType)
         } else {
-            // API 29: FOREGROUND_SERVICE_TYPE_MICROPHONE not available
             if (currentAudioSource == AudioCaptureManager.Source.SYSTEM_AUDIO) {
                 startForeground(
                     NOTIFICATION_ID, notification,
@@ -403,8 +692,6 @@ class TranslationService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Use FLAG_UPDATE_CURRENT so the PendingIntent action is replaced correctly
-        // when toggling between Pause and Resume.
         val pauseResumeIntent = PendingIntent.getService(
             this, 2,
             Intent(this, TranslationService::class.java).apply {
@@ -426,7 +713,7 @@ class TranslationService : Service() {
             .setSmallIcon(R.drawable.ic_mic_notification)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .setUsesChronometer(!paused) // show elapsed time while recording
+            .setUsesChronometer(!paused)
             .addAction(
                 0,
                 if (paused) getString(R.string.notification_action_resume) else getString(R.string.notification_action_pause),
@@ -437,9 +724,13 @@ class TranslationService : Service() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        stopping = true
         pipelineJob?.cancel()
+        pipelineJob = null
+        shutdownJob?.cancel()
+        shutdownJob = null
+        cleanup()
         serviceScope.cancel()
-        uiState.setRunning(false)
+        super.onDestroy()
     }
 }

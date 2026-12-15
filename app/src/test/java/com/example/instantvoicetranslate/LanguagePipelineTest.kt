@@ -1,10 +1,11 @@
 package com.example.instantvoicetranslate
 
+import com.example.instantvoicetranslate.asr.SegmentDraft
+import com.example.instantvoicetranslate.asr.SegmentFinal
 import com.example.instantvoicetranslate.asr.SpeechRecognizer
 import com.example.instantvoicetranslate.data.AppSettings
 import com.example.instantvoicetranslate.data.TranslationUiState
 import com.example.instantvoicetranslate.translation.TextTranslator
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -30,11 +31,8 @@ class LanguagePipelineTest {
      * Fake SpeechRecognizer that tracks language passed during initialization.
      */
     class FakeSpeechRecognizer : SpeechRecognizer {
-        private val _partialText = MutableStateFlow("")
-        override val partialText: StateFlow<String> = _partialText.asStateFlow()
-
-        private val _recognizedSegments = MutableSharedFlow<String>(extraBufferCapacity = 16)
-        override val recognizedSegments: SharedFlow<String> = _recognizedSegments.asSharedFlow()
+        private val _drafts = MutableSharedFlow<SegmentDraft>(extraBufferCapacity = 16)
+        override val drafts: SharedFlow<SegmentDraft> = _drafts.asSharedFlow()
 
         private val _isReady = MutableStateFlow(false)
         override val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
@@ -57,10 +55,10 @@ class LanguagePipelineTest {
             _isReady.value = true
         }
 
-        override fun startRecognition(audioFlow: Flow<FloatArray>) {}
-        override fun stopRecognition() {
-            _partialText.value = ""
-        }
+        override fun onSegmentStarted(segmentId: Long, epoch: Int) {}
+        override fun onSegmentAudio(segmentId: Long, samples: FloatArray) {}
+        override suspend fun onSegmentEnded(segmentId: Long, epoch: Int): SegmentFinal? = null
+        override fun abortOpenSegment() {}
 
         override fun release() {
             _isReady.value = false
