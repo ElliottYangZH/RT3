@@ -17,11 +17,11 @@ val keystoreProperties = Properties().apply {
 }
 
 android {
-    namespace = "com.example.instantvoicetranslate"
+    namespace = "com.elliottyangzh.rt3"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.instantvoicetranslate"
+        applicationId = "com.elliottyangzh.rt3"
         minSdk = 29 // Android 10 — required for AudioPlaybackCapture
         targetSdk = 36
         versionCode = 2

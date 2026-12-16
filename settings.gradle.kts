@@ -21,5 +21,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "InstantVoiceTranslate"
+rootProject.name = "RT3"
 include(":app")

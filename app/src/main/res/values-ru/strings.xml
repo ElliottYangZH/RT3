@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">VoiceTranslate</string>
+    <string name="app_name">RT3</string>
 
     <!-- Main Screen -->
     <string name="action_settings">Настройки</string>
