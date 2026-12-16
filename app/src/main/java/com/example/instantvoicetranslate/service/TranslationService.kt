@@ -32,9 +32,16 @@ import com.example.instantvoicetranslate.audio.InputMode
 import com.example.instantvoicetranslate.audio.RouteState
 import com.example.instantvoicetranslate.data.ModelDownloader
 import com.example.instantvoicetranslate.data.SettingsRepository
+import com.example.instantvoicetranslate.data.transcript.TranscriptEvent
+import com.example.instantvoicetranslate.data.transcript.TranscriptStore
+import com.example.instantvoicetranslate.data.transcript.TranscriptWriter
 import com.example.instantvoicetranslate.data.TranslationStatus
 import com.example.instantvoicetranslate.data.TranslationUiState
-import com.example.instantvoicetranslate.translation.NllbTranslator
+import com.example.instantvoicetranslate.translation.MlKitModelManager
+import com.example.instantvoicetranslate.translation.MlKitTranslator
+import com.example.instantvoicetranslate.translation.ModelNotInstalledException
+import com.example.instantvoicetranslate.translation.TranslationLanguages
+import com.example.instantvoicetranslate.translation.UnsupportedLanguageException
 import com.example.instantvoicetranslate.translation.TextTranslator
 import com.example.instantvoicetranslate.tts.TtsEngine
 import dagger.hilt.android.AndroidEntryPoint
@@ -71,6 +78,11 @@ class TranslationService : Service() {
         const val EXTRA_INPUT_MODE = "input_mode"
         const val EXTRA_PROJECTION_RESULT_CODE = "projection_result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
+        const val ACTION_SET_SEGMENT_SOURCE = "com.example.instantvoicetranslate.SET_SEGMENT_SOURCE"
+        const val ACTION_SET_RETENTION = "com.example.instantvoicetranslate.SET_RETENTION"
+        const val EXTRA_RETENTION_ENABLED = "retention_enabled"
+        const val EXTRA_SEGMENT_ID = "segment_id"
+        const val EXTRA_SEGMENT_LANGUAGE = "segment_language"
         private const val NOTIFICATION_ID = 1
         private const val MAX_CONCURRENT_TRANSLATIONS = 3
         private const val WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1000L
@@ -87,11 +99,13 @@ class TranslationService : Service() {
     @Inject lateinit var senseVoiceRecognizer: SenseVoiceRecognizer
     @Inject lateinit var vadBackend: SherpaVadBackend
     @Inject lateinit var translator: TextTranslator
-    @Inject lateinit var nllbTranslator: NllbTranslator
+    @Inject lateinit var mlKitTranslator: MlKitTranslator
+    @Inject lateinit var mlKitModelManager: MlKitModelManager
     @Inject lateinit var ttsEngine: TtsEngine
     @Inject lateinit var uiState: TranslationUiState
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var modelDownloader: ModelDownloader
+    @Inject lateinit var transcriptStore: TranscriptStore
 
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
@@ -114,6 +128,8 @@ class TranslationService : Service() {
     private var currentInputMode = InputMode.PHONE_MICROPHONE
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
+    private var transcriptWriter: TranscriptWriter? = null
+    private var retentionSessionId: String = ""
     private var wakeLock: PowerManager.WakeLock? = null
 
     private var segmenter: PhraseSegmenter? = null
@@ -122,7 +138,11 @@ class TranslationService : Service() {
     private var sessionSourceLanguage: String = ""
     private var sessionTargetLanguage: String = ""
     private var autoSpeak: Boolean = true
+    private var cantoneseFallback: Boolean = false
     private var translationSemaphore = Semaphore(MAX_CONCURRENT_TRANSLATIONS)
+
+    /** Segments already translated for the current attempt. */
+    private val attemptedSegments = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     private val segmentCounter = AtomicLong(0)
     private val translationBuffer = ConcurrentHashMap<Long, String>()
@@ -162,6 +182,29 @@ class TranslationService : Service() {
             ACTION_RETRY_ROUTE -> {
                 if (audioCaptureManager.isCapturing.value) {
                     audioCaptureManager.retryRoute()
+                }
+            }
+            ACTION_SET_RETENTION -> {
+                setRetention(intent.getBooleanExtra(EXTRA_RETENTION_ENABLED, false))
+            }
+            ACTION_SET_SEGMENT_SOURCE -> {
+                val segmentId = intent.getLongExtra(EXTRA_SEGMENT_ID, -1L)
+                val language = intent.getStringExtra(EXTRA_SEGMENT_LANGUAGE)
+                val retryTranslator = activeTranslator
+                if (segmentId >= 0 && language != null && retryTranslator != null) {
+                    uiState.setSegmentSourceOverride(segmentId, language)
+                    attemptedSegments.remove(segmentId)
+                    val segment = uiState.segments.value.firstOrNull { it.segmentId == segmentId }
+                    val text = segment?.finalOriginal
+                    if (text != null) {
+                        translateSegment(
+                            segmentId,
+                            text,
+                            segment.detectedLanguage,
+                            retryTranslator,
+                            sessionGeneration.get()
+                        )
+                    }
                 }
             }
         }
@@ -231,6 +274,7 @@ class TranslationService : Service() {
         nextTtsSeqNum.set(0)
         lastTranslatedSegment = null
         isPaused = false
+        attemptedSegments.clear()
         inFlightTranslations.clear()
         translationSemaphore = Semaphore(MAX_CONCURRENT_TRANSLATIONS)
         uiState.setInputMode(currentInputMode)
@@ -248,8 +292,13 @@ class TranslationService : Service() {
                 sessionSourceLanguage = srcLang
                 sessionTargetLanguage = tgtLang
                 autoSpeak = settings.autoSpeak
+                cantoneseFallback = settings.cantoneseFallback
 
-                uiState.startSession(OffsetDateTime.now(), tgtLang, captionMode)
+                val sessionStartedAt = OffsetDateTime.now()
+                val sessionId = uiState.startSession(sessionStartedAt, tgtLang, captionMode)
+                if (uiState.retentionEnabled.value) {
+                    openRetention(sessionId, sessionStartedAt, tgtLang, captionMode.name)
+                }
 
                 // Boundary owner: Silero VAD, required in both caption modes.
                 if (!modelDownloader.isVadModelReady()) {
@@ -305,17 +354,13 @@ class TranslationService : Service() {
                 activeEngine = engine
 
                 val selectedTranslator: TextTranslator = if (settings.offlineMode) {
+                    // Readiness is refreshed at session start, never on the caption path.
                     try {
-                        if (!nllbTranslator.isInitialized) {
-                            nllbTranslator.initialize()
-                        }
-                        nllbTranslator
-                    } catch (e: Throwable) {
-                        Log.e(TAG, "Offline translator init failed", e)
-                        uiState.setError("Offline translation unavailable: ${e.message}")
-                        stopPipeline()
-                        return@launch
+                        mlKitModelManager.refresh()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not refresh translation model readiness", e)
                     }
+                    mlKitTranslator
                 } else {
                     translator
                 }
@@ -349,6 +394,15 @@ class TranslationService : Service() {
                         if (generation != sessionGeneration.get()) return@collect
                         seg.noteGap(gap)
                         uiState.addGap(gap)
+                        appendRetentionEvent(
+                            TranscriptEvent.CaptureGap(
+                                sessionId = retentionSessionId,
+                                reason = gap.reason,
+                                startOffsetMs = gap.startOffsetMs,
+                                durationMs = gap.durationMs,
+                                epoch = gap.epoch,
+                            )
+                        )
                     }
                 }
                 launch {
@@ -416,6 +470,15 @@ class TranslationService : Service() {
                         )
                         seg.noteGap(gap)
                         uiState.addGap(gap)
+                        appendRetentionEvent(
+                            TranscriptEvent.CaptureGap(
+                                sessionId = retentionSessionId,
+                                reason = gap.reason,
+                                startOffsetMs = gap.startOffsetMs,
+                                durationMs = gap.durationMs,
+                                epoch = gap.epoch,
+                            )
+                        )
                         pausedSinceMs = 0L
                     }
 
@@ -451,6 +514,7 @@ class TranslationService : Service() {
                                             final.detectedLanguage,
                                             sessionTargetLanguage
                                         )
+                                        recordSegmentFinal(final)
                                         startTranslation(final, selectedTranslator, generation)
                                     } else {
                                         uiState.failSegment(event.segmentId, "no speech recognized")
@@ -477,16 +541,61 @@ class TranslationService : Service() {
         engineTranslator: TextTranslator,
         generation: Long
     ) {
-        val segment = uiState.segments.value.firstOrNull { it.segmentId == final.segmentId } ?: return
-        val effectiveSource = final.detectedLanguage ?: sessionSourceLanguage
+        translateSegment(
+            final.segmentId,
+            final.text,
+            final.detectedLanguage,
+            engineTranslator,
+            generation
+        )
+    }
+
+    /**
+     * Translate one finalized segment at most once per requested attempt.
+     *
+     * Out-of-order results are applied by segment id; the display stays ordered
+     * by speech time because segments are never reordered. The target language
+     * was snapshotted when the segment was finalized.
+     */
+    private fun translateSegment(
+        segmentId: Long,
+        text: String,
+        detectedLanguage: String?,
+        engineTranslator: TextTranslator,
+        generation: Long
+    ) {
+        val segment = uiState.segments.value.firstOrNull { it.segmentId == segmentId } ?: return
+        if (!attemptedSegments.add(segmentId)) return
+
+        val actualSource = detectedLanguage ?: segment.manualSourceLanguage ?: sessionSourceLanguage
         val target = segment.targetLanguage
 
-        if (effectiveSource == target) {
-            uiState.setTranslation(final.segmentId, TranslationStatus.SAME_AS_TARGET, null)
+        // Optional best-effort Cantonese pivot. The actual source is retained.
+        val pivot = if (cantoneseFallback) TranslationLanguages.cantonesePivot(actualSource) else null
+        val translationSource = segment.manualSourceLanguage ?: pivot ?: actualSource
+        TranslationLanguages.fallbackNote(actualSource, translationSource)?.let { note ->
+            uiState.setSegmentFallbackNote(segmentId, note)
+        }
+
+        if (TranslationLanguages.isSameLanguage(translationSource, target)) {
+            uiState.setTranslation(
+                segmentId,
+                TranslationStatus.SAME_AS_TARGET,
+                TranslationLanguages.SAME_AS_TARGET_LABEL
+            )
+            appendRetentionEvent(
+                TranscriptEvent.TranslationResult(
+                    sessionId = retentionSessionId,
+                    segmentId = segmentId,
+                    status = TranslationStatus.SAME_AS_TARGET.name,
+                    text = null,
+                    failure = null,
+                )
+            )
             return
         }
 
-        uiState.setTranslation(final.segmentId, TranslationStatus.IN_PROGRESS, null)
+        uiState.setTranslation(segmentId, TranslationStatus.IN_PROGRESS, null)
         val seqNum = segmentCounter.getAndIncrement()
         val contextSegment = lastTranslatedSegment
 
@@ -494,30 +603,135 @@ class TranslationService : Service() {
             translationSemaphore.acquire()
             try {
                 if (generation != sessionGeneration.get()) return@launch
-                val result = engineTranslator.translate(
-                    final.text,
-                    effectiveSource,
-                    target,
-                    contextSegment
-                )
+                val result = engineTranslator.translate(text, translationSource, target, contextSegment)
                 if (generation != sessionGeneration.get()) return@launch
                 result.onSuccess { translated ->
                     lastTranslatedSegment = translated
-                    uiState.setTranslation(final.segmentId, TranslationStatus.DONE, translated)
+                    uiState.setTranslation(segmentId, TranslationStatus.DONE, translated)
+                    appendRetentionEvent(
+                        TranscriptEvent.TranslationResult(
+                            sessionId = retentionSessionId,
+                            segmentId = segmentId,
+                            status = TranslationStatus.DONE.name,
+                            text = translated,
+                            failure = null,
+                        )
+                    )
                     if (autoSpeak) {
                         translationBuffer[seqNum] = translated
                         flushTtsBuffer()
                     }
                 }.onFailure { error ->
-                    Log.e(TAG, "Translation failed for segment ${final.segmentId}", error)
-                    uiState.setTranslation(final.segmentId, TranslationStatus.FAILED, null)
+                    Log.e(TAG, "Translation failed for segment $segmentId", error)
+                    val status = when (error) {
+                        is UnsupportedLanguageException -> TranslationStatus.UNSUPPORTED_SOURCE
+                        is ModelNotInstalledException -> TranslationStatus.MODEL_NOT_INSTALLED
+                        else -> TranslationStatus.FAILED
+                    }
+                    uiState.setTranslation(segmentId, status, null)
+                    uiState.failSegment(segmentId, error.message ?: "translation failed")
+                    appendRetentionEvent(
+                        TranscriptEvent.TranslationResult(
+                            sessionId = retentionSessionId,
+                            segmentId = segmentId,
+                            status = status.name,
+                            text = null,
+                            failure = error.message,
+                        )
+                    )
                 }
             } finally {
                 translationSemaphore.release()
-                inFlightTranslations.remove(final.segmentId)
+                inFlightTranslations.remove(segmentId)
             }
         }
-        inFlightTranslations[final.segmentId] = job
+        inFlightTranslations[segmentId] = job
+    }
+
+    // ---------------------------------------------------------------- retention
+
+    private fun openRetention(
+        sessionId: String,
+        startedAt: java.time.OffsetDateTime,
+        targetLanguage: String,
+        captionMode: String
+    ) {
+        closeRetention(deleteFile = false)
+        retentionSessionId = sessionId
+        val writer = transcriptStore.newWriter(sessionId)
+        if (!writer.open()) {
+            uiState.setRetentionFailed(writer.lastError ?: "could not open transcript file")
+            return
+        }
+        transcriptWriter = writer
+        appendRetentionEvent(
+            TranscriptEvent.SessionStart(
+                sessionId = sessionId,
+                startedAtEpochMs = startedAt.toInstant().toEpochMilli(),
+                utcOffsetSeconds = startedAt.offset.totalSeconds,
+                targetLanguage = targetLanguage,
+                captionMode = captionMode,
+            )
+        )
+    }
+
+    private fun setRetention(enabled: Boolean) {
+        uiState.setRetentionEnabled(enabled)
+        if (enabled) {
+            val session = uiState.session.value
+            if (session != null && transcriptWriter == null) {
+                openRetention(
+                    session.sessionId,
+                    session.startedAt,
+                    session.targetLanguage,
+                    session.captionMode.name
+                )
+            }
+        } else {
+            // Opting out must not leave a history entry behind.
+            closeRetention(deleteFile = true)
+        }
+    }
+
+    /**
+     * Append one event. A failed write is reported and retention stops; capture
+     * and in-memory captions keep running and one-time export stays available.
+     */
+    private fun appendRetentionEvent(event: TranscriptEvent) {
+        val writer = transcriptWriter ?: return
+        if (!writer.append(event)) {
+            uiState.setRetentionFailed(writer.lastError ?: "transcript write failed")
+            closeRetention(deleteFile = false)
+        }
+    }
+
+    private fun closeRetention(deleteFile: Boolean) {
+        val writer = transcriptWriter
+        transcriptWriter = null
+        writer?.close()
+        if (deleteFile && retentionSessionId.isNotEmpty()) {
+            transcriptStore.delete(retentionSessionId)
+        }
+    }
+
+    private fun recordSegmentFinal(final: SegmentFinal) {
+        val segment = uiState.segments.value.firstOrNull { it.segmentId == final.segmentId } ?: return
+        appendRetentionEvent(
+            TranscriptEvent.SegmentFinal(
+                sessionId = retentionSessionId,
+                segmentId = final.segmentId,
+                epoch = final.epoch,
+                startOffsetMs = segment.startOffsetMs,
+                endOffsetMs = segment.endOffsetMs,
+                text = final.text,
+                detectedLanguage = final.detectedLanguage,
+                configuredSourceLanguage = segment.configuredSourceLanguage,
+                effectiveSourceLanguage = segment.effectiveSourceLanguage,
+                targetLanguage = segment.targetLanguage,
+                manualSourceLanguage = segment.manualSourceLanguage,
+                fallbackNote = segment.fallbackNote,
+            )
+        )
     }
 
     private fun flushTtsBuffer() {
@@ -574,6 +788,22 @@ class TranslationService : Service() {
                 withTimeoutOrNull(TRANSLATION_DRAIN_MS) {
                     inFlightTranslations.values.toList().joinAll()
                 }
+
+                try {
+                    mlKitTranslator.releasePooledTranslators()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to release pooled translators", e)
+                }
+
+                if (transcriptWriter != null) {
+                    appendRetentionEvent(
+                        TranscriptEvent.SessionEnd(
+                            sessionId = retentionSessionId,
+                            endedAtEpochMs = System.currentTimeMillis(),
+                        )
+                    )
+                }
+                closeRetention(deleteFile = false)
             } catch (e: Exception) {
                 Log.w(TAG, "Shutdown error", e)
             } finally {

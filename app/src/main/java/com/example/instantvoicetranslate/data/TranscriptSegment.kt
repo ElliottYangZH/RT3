@@ -36,7 +36,11 @@ data class TranscriptSegment(
     val targetLanguage: String,
     val translationStatus: TranslationStatus,
     val translatedText: String?,
-    val failure: String?
+    val failure: String?,
+    /** Explicit user-selected source language for an unsupported or unknown language. */
+    val manualSourceLanguage: String? = null,
+    /** Label for a best-effort language pivot, if one was used. */
+    val fallbackNote: String? = null
 ) {
     val isFinalized: Boolean get() = finalOriginal != null
 }

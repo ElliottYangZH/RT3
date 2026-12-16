@@ -135,6 +135,13 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
+    // ML Kit on-device translation (offline path). Version verified against
+    // Google Maven metadata for com.google.mlkit:translate.
+    implementation("com.google.mlkit:translate:17.0.3")
+
+    // Task -> suspend bridge for ML Kit, aligned with kotlinx-coroutines 1.10.2
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
+
     // Sherpa-ONNX for streaming ASR (local AAR)
     implementation(files("libs/sherpa-onnx.aar"))
 
@@ -155,4 +162,6 @@ dependencies {
     // Unit tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    // Real org.json on the JVM so transcript codec tests exercise actual parsing.
+    testImplementation("org.json:json:20261213")
 }

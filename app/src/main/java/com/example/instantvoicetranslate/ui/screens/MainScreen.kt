@@ -9,6 +9,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -44,6 +46,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -62,9 +65,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.instantvoicetranslate.R
 import com.example.instantvoicetranslate.asr.CaptionMode
 import com.example.instantvoicetranslate.audio.AudioCaptureManager
+import com.example.instantvoicetranslate.export.ExportArtifact
 import com.example.instantvoicetranslate.audio.InputMode
 import com.example.instantvoicetranslate.audio.RouteState
 import com.example.instantvoicetranslate.data.ModelStatus
+import com.example.instantvoicetranslate.data.TranscriptSegment
+import com.example.instantvoicetranslate.data.TranslationStatus
 import com.example.instantvoicetranslate.ui.utils.LanguageUtils
 import com.example.instantvoicetranslate.ui.viewmodel.MainViewModel
 
@@ -85,6 +91,22 @@ fun MainScreen(
     val routeState by viewModel.routeState.collectAsStateWithLifecycle()
     val inputMode by viewModel.inputMode.collectAsStateWithLifecycle()
     val interruption by viewModel.interruption.collectAsStateWithLifecycle()
+    val segments by viewModel.segments.collectAsStateWithLifecycle()
+    val retentionEnabled by viewModel.retentionEnabled.collectAsStateWithLifecycle()
+    val retentionFailed by viewModel.retentionFailed.collectAsStateWithLifecycle()
+    val session by viewModel.session.collectAsStateWithLifecycle()
+    val exportArtifact by viewModel.exportArtifact.collectAsStateWithLifecycle()
+    val exportError by viewModel.exportError.collectAsStateWithLifecycle()
+
+    val saveMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
+    val saveTextLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
+    val unsupportedSegment = segments.lastOrNull {
+        it.translationStatus == TranslationStatus.UNSUPPORTED_SOURCE
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
@@ -214,6 +236,34 @@ fun MainScreen(
                     onRetry = { viewModel.retryRoute() },
                     onSwitchToPhone = { viewModel.updateInputMode(InputMode.PHONE_MICROPHONE) },
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+                TranscriptSection(
+                    retentionEnabled = retentionEnabled,
+                    retentionFailed = retentionFailed,
+                    hasSession = session != null,
+                    exportArtifact = exportArtifact,
+                    exportError = exportError,
+                    onToggleRetention = { viewModel.setRetentionEnabled(it) },
+                    onExportMarkdown = { viewModel.exportSnapshot(true) },
+                    onExportText = { viewModel.exportSnapshot(false) },
+                    onSaveFile = { artifact ->
+                        if (artifact.mimeType == "text/markdown") {
+                            saveMarkdownLauncher.launch(artifact.suggestedName)
+                        } else {
+                            saveTextLauncher.launch(artifact.suggestedName)
+                        }
+                    },
+                    onShareFile = { viewModel.shareIntent()?.let { context.startActivity(it) } },
+                )
+                if (unsupportedSegment != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    UnsupportedSourceCard(
+                        segment = unsupportedSegment,
+                        onSelectSource = { language ->
+                            viewModel.setSegmentSourceOverride(unsupportedSegment.segmentId, language)
+                        },
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -542,6 +592,112 @@ private fun CaptionModeSelector(
             enabled = enabled,
         ) {
             Text(stringResource(R.string.caption_mode_phrase))
+        }
+    }
+}
+
+@Composable
+private fun TranscriptSection(
+    retentionEnabled: Boolean,
+    retentionFailed: String?,
+    hasSession: Boolean,
+    exportArtifact: ExportArtifact?,
+    exportError: String?,
+    onToggleRetention: (Boolean) -> Unit,
+    onExportMarkdown: () -> Unit,
+    onExportText: () -> Unit,
+    onSaveFile: (ExportArtifact) -> Unit,
+    onShareFile: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.save_transcript_label),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(checked = retentionEnabled, onCheckedChange = onToggleRetention)
+            }
+            if (retentionFailed != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.retention_failed),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = onExportMarkdown,
+                    enabled = hasSession,
+                ) { Text(stringResource(R.string.export_markdown)) }
+                FilledTonalButton(
+                    onClick = onExportText,
+                    enabled = hasSession,
+                ) { Text(stringResource(R.string.export_text)) }
+            }
+
+            if (exportArtifact != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = exportArtifact.suggestedName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { onSaveFile(exportArtifact) }) {
+                        Text(stringResource(R.string.save_file))
+                    }
+                    FilledTonalButton(onClick = onShareFile) {
+                        Text(stringResource(R.string.share_file))
+                    }
+                }
+            }
+
+            if (exportError != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = exportError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UnsupportedSourceCard(
+    segment: TranscriptSegment,
+    onSelectSource: (String) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = stringResource(R.string.unsupported_source_title),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                text = segment.finalOriginal ?: "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LanguageUtils.sourceLanguages.forEach { (code, name) ->
+                    FilledTonalButton(onClick = { onSelectSource(code) }) {
+                        Text(name)
+                    }
+                }
+            }
         }
     }
 }

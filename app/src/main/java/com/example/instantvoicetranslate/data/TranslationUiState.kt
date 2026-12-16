@@ -70,6 +70,12 @@ class TranslationUiState @Inject constructor() {
     private val _session = MutableStateFlow<TranscriptSession?>(null)
     val session: StateFlow<TranscriptSession?> = _session.asStateFlow()
 
+    private val _retentionEnabled = MutableStateFlow(false)
+    val retentionEnabled: StateFlow<Boolean> = _retentionEnabled.asStateFlow()
+
+    private val _retentionFailed = MutableStateFlow<String?>(null)
+    val retentionFailed: StateFlow<String?> = _retentionFailed.asStateFlow()
+
     private var syntheticSegmentId = 1_000_000L
 
     // ---------------------------------------------------------------- session
@@ -90,6 +96,17 @@ class TranslationUiState @Inject constructor() {
     }
 
     fun sessionId(): String = _session.value?.sessionId ?: ""
+
+    fun setRetentionEnabled(enabled: Boolean) {
+        _retentionEnabled.value = enabled
+        if (enabled) {
+            _retentionFailed.value = null
+        }
+    }
+
+    fun setRetentionFailed(message: String?) {
+        _retentionFailed.value = message
+    }
 
     // ---------------------------------------------------------------- segments
 
@@ -146,6 +163,27 @@ class TranslationUiState @Inject constructor() {
                 failure = null,
             )
         }
+    }
+
+    /**
+     * Manual source selection for an unsupported or unknown language. The
+     * detected language is retained; the manual choice becomes the effective
+     * translation source and the segment is ready for a new attempt.
+     */
+    fun setSegmentSourceOverride(segmentId: Long, language: String) {
+        update(segmentId) { segment ->
+            segment.copy(
+                manualSourceLanguage = language,
+                effectiveSourceLanguage = language,
+                translationStatus = TranslationStatus.PENDING,
+                translatedText = null,
+                failure = null,
+            )
+        }
+    }
+
+    fun setSegmentFallbackNote(segmentId: Long, note: String?) {
+        update(segmentId) { it.copy(fallbackNote = note) }
     }
 
     fun setTranslation(segmentId: Long, status: TranslationStatus, text: String?) {

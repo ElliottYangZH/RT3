@@ -1,18 +1,23 @@
 package com.example.instantvoicetranslate.ui.viewmodel
 
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.instantvoicetranslate.data.AppSettings
-import com.example.instantvoicetranslate.data.ModelStatus
 import com.example.instantvoicetranslate.data.SettingsRepository
-import com.example.instantvoicetranslate.translation.NllbModelManager
-import com.example.instantvoicetranslate.translation.NllbTranslator
+import com.example.instantvoicetranslate.data.transcript.SavedSession
+import com.example.instantvoicetranslate.data.transcript.TranscriptStore
+import com.example.instantvoicetranslate.export.ExportArtifact
+import com.example.instantvoicetranslate.export.ExportFiles
+import com.example.instantvoicetranslate.export.SavedSessionExport
+import com.example.instantvoicetranslate.export.TranscriptExporter
+import com.example.instantvoicetranslate.translation.MlKitModelManager
 import com.example.instantvoicetranslate.ui.theme.ThemeMode
 import com.example.instantvoicetranslate.ui.utils.LanguageUtils
+import com.google.mlkit.nl.translate.TranslateLanguage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -20,65 +25,132 @@ import javax.inject.Inject
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
-    private val nllbModelManager: NllbModelManager,
-    private val nllbTranslator: NllbTranslator,
+    private val mlKitModelManager: MlKitModelManager,
+    private val transcriptStore: TranscriptStore,
+    private val exportFiles: ExportFiles,
 ) : ViewModel() {
-
-    companion object {
-        private const val TAG = "SettingsViewModel"
-    }
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
-    val nllbModelStatus: StateFlow<ModelStatus> = nllbModelManager.status
+    /** Languages whose models are installed on this device. */
+    val mlKitDownloaded: StateFlow<Set<String>> = mlKitModelManager.downloaded
+
+    /** App languages that ML Kit actually supports, for pre-download. */
+    val mlKitLanguages: List<Pair<String, String>> =
+        (LanguageUtils.sourceLanguages + LanguageUtils.onlineTargetLanguages)
+            .distinctBy { it.first }
+            .filter { TranslateLanguage.fromLanguageTag(it.first) != null }
+            .sortedBy { it.second }
+
+    private val _savedSessions = kotlinx.coroutines.flow.MutableStateFlow<List<SavedSession>>(emptyList())
+    val savedSessions: StateFlow<List<SavedSession>> = _savedSessions.asStateFlow()
+
+    private val _exportArtifact = kotlinx.coroutines.flow.MutableStateFlow<ExportArtifact?>(null)
+    val exportArtifact: StateFlow<ExportArtifact?> = _exportArtifact.asStateFlow()
+
+    private val _exportError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
     init {
-        // Set initial NLLB status based on whether model is already downloaded
-        if (nllbModelManager.isModelReady()) {
-            nllbModelManager.updateStatus(ModelStatus.Ready)
+        viewModelScope.launch {
+            runCatching { mlKitModelManager.refresh() }
+        }
+        refreshSavedSessions()
+    }
+
+    fun refreshSavedSessions() {
+        viewModelScope.launch {
+            _savedSessions.value = runCatching { transcriptStore.listSessions() }.getOrDefault(emptyList())
         }
     }
 
-    fun downloadNllbModel() {
+    fun deleteSavedSession(sessionId: String) {
         viewModelScope.launch {
-            nllbModelManager.ensureModelAvailable()
+            runCatching { transcriptStore.delete(sessionId) }
+            refreshSavedSessions()
+        }
+    }
 
-            // Warmup: initialize NLLB translator to force DJL native lib
-            // extraction/caching while we still have internet (if needed).
-            // This ensures offline mode works later without any network calls.
-            if (nllbModelManager.isModelReady()) {
-                nllbModelManager.updateStatus(
-                    ModelStatus.Initializing("Warming up offline translation...")
+    /** Reopen a saved session and write an export file from it. */
+    fun exportSavedSession(sessionId: String, markdown: Boolean) {
+        viewModelScope.launch {
+            val replay = runCatching { transcriptStore.open(sessionId) }.getOrNull()
+            val snapshot = replay?.let { SavedSessionExport.snapshot(it) }
+            if (snapshot == null) {
+                _exportError.value = "Could not read the saved transcript"
+                return@launch
+            }
+            val content = if (markdown) {
+                TranscriptExporter.markdown(snapshot)
+            } else {
+                TranscriptExporter.plainText(snapshot)
+            }
+            val extension = if (markdown) "md" else "txt"
+            try {
+                val file = exportFiles.write(
+                    TranscriptExporter.fileName(snapshot.startedAt, extension),
+                    content
                 )
-                try {
-                    nllbTranslator.initialize()
-                    Log.i(TAG, "NLLB warmup completed, releasing to free RAM")
-                    nllbTranslator.release()
-                    nllbModelManager.updateStatus(ModelStatus.Ready)
-                } catch (e: Throwable) {
-                    Log.e(TAG, "NLLB warmup failed", e)
-                    nllbModelManager.updateStatus(
-                        ModelStatus.Error("Warmup failed: ${e.message}")
-                    )
-                }
+                _exportArtifact.value = ExportArtifact(
+                    file = file,
+                    mimeType = if (markdown) "text/markdown" else "text/plain",
+                    suggestedName = file.name,
+                )
+                _exportError.value = null
+            } catch (e: Exception) {
+                _exportError.value = "Export failed: ${e.message}"
             }
         }
     }
 
-    fun deleteNllbModel() {
+    fun writeExportTo(uri: android.net.Uri) {
+        val artifact = _exportArtifact.value ?: return
         viewModelScope.launch {
-            // Disable offline mode before deleting model
-            settingsRepository.updateOfflineMode(false)
-            nllbModelManager.deleteModel()
+            try {
+                // The application context is reachable through the repository context.
+                val resolver = exportFiles.context.contentResolver
+                resolver.openOutputStream(uri)?.use { out -> out.write(artifact.file.readBytes()) }
+                    ?: throw IllegalStateException("could not open destination")
+                _exportError.value = null
+            } catch (e: Exception) {
+                _exportError.value = "Save failed: ${e.message}"
+            }
+        }
+    }
+
+    fun shareIntent(): android.content.Intent? {
+        val artifact = _exportArtifact.value ?: return null
+        val uri = androidx.core.content.FileProvider.getUriForFile(
+            exportFiles.context,
+            exportFiles.authority,
+            artifact.file,
+        )
+        return android.content.Intent.createChooser(
+            android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = artifact.mimeType
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "Share transcript"
+        )
+    }
+
+    fun downloadMlKitLanguage(code: String) {
+        viewModelScope.launch {
+            runCatching { mlKitModelManager.download(code) }
+        }
+    }
+
+    fun deleteMlKitLanguage(code: String) {
+        viewModelScope.launch {
+            runCatching { mlKitModelManager.delete(code) }
         }
     }
 
     fun updateOfflineMode(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepository.updateOfflineMode(enabled)
-            // If user switches from offline to online and the selected target language
-            // is not available in online mode, reset to default "ru"
             if (!enabled) {
                 val currentTarget = settings.value.targetLanguage
                 val onlineCodes = LanguageUtils.onlineTargetLanguages.map { it.first }
@@ -87,6 +159,10 @@ class SettingsViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    fun updateCantoneseFallback(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.updateCantoneseFallback(enabled) }
     }
 
     fun updateTtsSpeed(speed: Float) {

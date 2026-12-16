@@ -87,6 +87,26 @@
     <string name="route_state_idle">Route not started</string>
     <string name="caption_mode_live">Live + translated</string>
     <string name="caption_mode_phrase">Phrase only</string>
+
+    <!-- Offline translation models -->
+    <string name="mlkit_models_hint">Download the languages you need before going offline.</string>
+    <string name="mlkit_installed">Installed</string>
+    <string name="mlkit_not_installed">Not installed</string>
+    <string name="label_cantonese_fallback">Cantonese to Chinese (best effort)</string>
+    <string name="cantonese_fallback_hint">Cantonese is kept as the source language. This translates the text as Chinese and may be inaccurate.</string>
+    <string name="unsupported_source_title">Source language not supported. Choose a source language:</string>
+
+    <!-- Transcript retention and export -->
+    <string name="save_transcript_label">Save transcript</string>
+    <string name="retention_failed">Transcript could not be saved. Capture continues.</string>
+    <string name="export_markdown">Export .md</string>
+    <string name="export_text">Export .txt</string>
+    <string name="save_file">Save file...</string>
+    <string name="share_file">Share file...</string>
+    <string name="saved_transcripts_title">Saved transcripts</string>
+    <string name="no_saved_sessions">No saved transcripts yet.</string>
+    <string name="saved_session_segments">%1$d segments</string>
+    <string name="action_delete_session">Delete</string>
     <string name="route_state_verifying">Verifying route</string>
     <string name="route_state_phone_active">Phone microphone active</string>
     <string name="route_state_headset_active">Headset microphone active</string>

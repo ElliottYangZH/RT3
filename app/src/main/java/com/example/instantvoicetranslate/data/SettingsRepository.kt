@@ -26,6 +26,8 @@ data class AppSettings(
     val inputMode: InputMode = InputMode.PHONE_MICROPHONE,
     /** Caption mode for microphone sessions. */
     val captionMode: CaptionMode = CaptionMode.LIVE_TRANSLATED,
+    /** Best-effort Cantonese pivot, off by default. */
+    val cantoneseFallback: Boolean = false,
     val sourceLanguage: String = "en",
     val targetLanguage: String = "ru",
     val ttsSpeed: Float = 1.0f,
@@ -54,6 +56,7 @@ class SettingsRepository @Inject constructor(
         private val KEY_AUDIO_SOURCE = stringPreferencesKey("audio_source")
         private val KEY_INPUT_MODE = stringPreferencesKey("input_mode")
         private val KEY_CAPTION_MODE = stringPreferencesKey("caption_mode")
+        private val KEY_CANTONESE_FALLBACK = booleanPreferencesKey("cantonese_fallback")
         private val KEY_SOURCE_LANG = stringPreferencesKey("source_language")
         private val KEY_TARGET_LANG = stringPreferencesKey("target_language")
         private val KEY_TTS_SPEED = floatPreferencesKey("tts_speed")
@@ -84,6 +87,7 @@ class SettingsRepository @Inject constructor(
                 try { CaptionMode.valueOf(it) }
                 catch (_: Exception) { CaptionMode.LIVE_TRANSLATED }
             } ?: CaptionMode.LIVE_TRANSLATED,
+            cantoneseFallback = prefs[KEY_CANTONESE_FALLBACK] ?: false,
             sourceLanguage = prefs[KEY_SOURCE_LANG] ?: "en",
             targetLanguage = prefs[KEY_TARGET_LANG] ?: "ru",
             ttsSpeed = prefs[KEY_TTS_SPEED] ?: 1.0f,
@@ -110,6 +114,10 @@ class SettingsRepository @Inject constructor(
 
     suspend fun updateInputMode(mode: InputMode) {
         context.dataStore.edit { it[KEY_INPUT_MODE] = mode.name }
+    }
+
+    suspend fun updateCantoneseFallback(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_CANTONESE_FALLBACK] = enabled }
     }
 
     suspend fun updateCaptionMode(mode: CaptionMode) {

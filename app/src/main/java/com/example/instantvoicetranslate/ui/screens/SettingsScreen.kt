@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,6 +22,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
@@ -57,6 +59,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.instantvoicetranslate.BuildConfig
 import com.example.instantvoicetranslate.R
 import com.example.instantvoicetranslate.data.ModelStatus
+import com.example.instantvoicetranslate.data.transcript.SavedSession
+import com.example.instantvoicetranslate.export.ExportArtifact
 import com.example.instantvoicetranslate.ui.theme.ThemeMode
 import com.example.instantvoicetranslate.ui.utils.LanguageUtils
 import com.example.instantvoicetranslate.ui.viewmodel.SettingsViewModel
@@ -68,7 +72,18 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val nllbStatus by viewModel.nllbModelStatus.collectAsStateWithLifecycle()
+    val mlKitDownloaded by viewModel.mlKitDownloaded.collectAsStateWithLifecycle()
+    val savedSessions by viewModel.savedSessions.collectAsStateWithLifecycle()
+    val exportArtifact by viewModel.exportArtifact.collectAsStateWithLifecycle()
+    val exportError by viewModel.exportError.collectAsStateWithLifecycle()
+
+    val appContext = LocalContext.current
+    val saveMdLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
+    val saveTxtLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
 
     Scaffold(
         topBar = {
@@ -119,12 +134,36 @@ fun SettingsScreen(
             // Offline Translation section
             SectionHeader(stringResource(R.string.section_offline_translation))
 
-            OfflineModeSection(
+            OfflineTranslationSection(
                 offlineMode = settings.offlineMode,
-                nllbStatus = nllbStatus,
+                cantoneseFallback = settings.cantoneseFallback,
+                downloaded = mlKitDownloaded,
+                languages = viewModel.mlKitLanguages,
                 onToggleOfflineMode = { viewModel.updateOfflineMode(it) },
-                onDownload = { viewModel.downloadNllbModel() },
-                onDelete = { viewModel.deleteNllbModel() },
+                onToggleCantoneseFallback = { viewModel.updateCantoneseFallback(it) },
+                onDownload = { viewModel.downloadMlKitLanguage(it) },
+                onDelete = { viewModel.deleteMlKitLanguage(it) },
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
+
+            // Saved transcripts
+            SectionHeader(stringResource(R.string.saved_transcripts_title))
+            SavedTranscriptsSection(
+                sessions = savedSessions,
+                exportArtifact = exportArtifact,
+                exportError = exportError,
+                onExportMd = { viewModel.exportSavedSession(it, true) },
+                onExportTxt = { viewModel.exportSavedSession(it, false) },
+                onDelete = { viewModel.deleteSavedSession(it) },
+                onSaveFile = { artifact ->
+                    if (artifact.mimeType == "text/markdown") {
+                        saveMdLauncher.launch(artifact.suggestedName)
+                    } else {
+                        saveTxtLauncher.launch(artifact.suggestedName)
+                    }
+                },
+                onShareFile = { viewModel.shareIntent()?.let { appContext.startActivity(it) } },
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
@@ -350,172 +389,163 @@ private fun AppLanguageSelector() {
 }
 
 @Composable
-private fun OfflineModeSection(
+private fun OfflineTranslationSection(
     offlineMode: Boolean,
-    nllbStatus: ModelStatus,
+    cantoneseFallback: Boolean,
+    downloaded: Set<String>,
+    languages: List<Pair<String, String>>,
     onToggleOfflineMode: (Boolean) -> Unit,
-    onDownload: () -> Unit,
-    onDelete: () -> Unit,
+    onToggleCantoneseFallback: (Boolean) -> Unit,
+    onDownload: (String) -> Unit,
+    onDelete: (String) -> Unit,
 ) {
-    val isModelReady = nllbStatus is ModelStatus.Ready
-
-    // Offline mode toggle — disabled until model is downloaded
     SwitchSetting(
         label = stringResource(R.string.offline_mode),
         checked = offlineMode,
         onCheckedChange = onToggleOfflineMode,
-        enabled = isModelReady,
     )
 
     Spacer(modifier = Modifier.height(8.dp))
 
-    when (nllbStatus) {
-        is ModelStatus.NotDownloaded -> {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+    Text(
+        text = stringResource(R.string.mlkit_models_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    languages.forEach { (code, name) ->
+        val installed = downloaded.contains(code)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "$name (${code.uppercase()})",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = stringResource(
+                    if (installed) R.string.mlkit_installed else R.string.mlkit_not_installed
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            if (installed) {
+                TextButton(onClick = { onDelete(code) }) {
+                    Text(stringResource(R.string.action_delete_model))
+                }
+            } else {
+                TextButton(onClick = { onDownload(code) }) {
+                    Text(stringResource(R.string.action_download))
+                }
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    SwitchSetting(
+        label = stringResource(R.string.label_cantonese_fallback),
+        checked = cantoneseFallback,
+        onCheckedChange = onToggleCantoneseFallback,
+    )
+    Text(
+        text = stringResource(R.string.cantonese_fallback_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+@Composable
+private fun SavedTranscriptsSection(
+    sessions: List<SavedSession>,
+    exportArtifact: ExportArtifact?,
+    exportError: String?,
+    onExportMd: (String) -> Unit,
+    onExportTxt: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onSaveFile: (ExportArtifact) -> Unit,
+    onShareFile: () -> Unit,
+) {
+    if (sessions.isEmpty()) {
+        Text(
+            text = stringResource(R.string.no_saved_sessions),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    sessions.forEach { session ->
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = formatSessionStart(session.startedAtEpochMs),
+                    style = MaterialTheme.typography.bodyMedium,
                 )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        stringResource(R.string.offline_download_title),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        stringResource(R.string.offline_download_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = onDownload,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.action_download))
+                Text(
+                    text = stringResource(R.string.saved_session_segments, session.segmentCount),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { onExportMd(session.sessionId) }) {
+                        Text(stringResource(R.string.export_markdown))
                     }
-                }
-            }
-        }
-
-        is ModelStatus.Downloading -> {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        stringResource(R.string.offline_downloading),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        nllbStatus.currentFile,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { nllbStatus.progress },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        "${(nllbStatus.progress * 100).toInt()}%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
-        is ModelStatus.Initializing -> {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        stringResource(R.string.offline_initializing),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (nllbStatus.step.isNotBlank()) {
-                        Text(
-                            nllbStatus.step,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    TextButton(onClick = { onExportTxt(session.sessionId) }) {
+                        Text(stringResource(R.string.export_text))
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-            }
-        }
-
-        is ModelStatus.Ready -> {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        stringResource(R.string.offline_model_installed),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Text(
-                        stringResource(R.string.offline_model_size),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = onDelete,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        ),
-                    ) {
-                        Text(stringResource(R.string.action_delete_model))
-                    }
-                }
-            }
-        }
-
-        is ModelStatus.Error -> {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer
-                )
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        stringResource(R.string.offline_download_failed),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
-                    Text(
-                        nllbStatus.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.7f),
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = onDownload,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.action_retry))
+                    TextButton(onClick = { onDelete(session.sessionId) }) {
+                        Text(stringResource(R.string.action_delete_session))
                     }
                 }
             }
         }
     }
+
+    if (exportArtifact != null) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = exportArtifact.suggestedName,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(onClick = { onSaveFile(exportArtifact) }) {
+                Text(stringResource(R.string.save_file))
+            }
+            FilledTonalButton(onClick = onShareFile) {
+                Text(stringResource(R.string.share_file))
+            }
+        }
+    }
+
+    if (exportError != null) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = exportError,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+}
+
+private fun formatSessionStart(epochMs: Long): String {
+    val formatter = java.time.format.DateTimeFormatter.ofPattern(
+        "yyyy-MM-dd HH:mm",
+        java.util.Locale.getDefault()
+    )
+    return java.time.Instant.ofEpochMilli(epochMs)
+        .atZone(java.time.ZoneId.systemDefault())
+        .format(formatter)
 }
 
 @Composable

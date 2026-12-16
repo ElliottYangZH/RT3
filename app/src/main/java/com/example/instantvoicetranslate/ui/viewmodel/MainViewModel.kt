@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.core.content.FileProvider
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -20,14 +22,20 @@ import com.example.instantvoicetranslate.data.ModelStatus
 import com.example.instantvoicetranslate.data.SettingsRepository
 import com.example.instantvoicetranslate.data.TranslationUiState
 import com.example.instantvoicetranslate.service.TranslationService
-import com.example.instantvoicetranslate.translation.NllbModelManager
-import com.example.instantvoicetranslate.translation.NllbTranslator
+import com.example.instantvoicetranslate.data.TranscriptSegment
+import com.example.instantvoicetranslate.data.TranscriptSession
+import com.example.instantvoicetranslate.export.ExportArtifact
+import com.example.instantvoicetranslate.export.ExportFiles
+import com.example.instantvoicetranslate.export.TranscriptExporter
+import com.example.instantvoicetranslate.export.TranscriptSnapshot
+import com.example.instantvoicetranslate.translation.MlKitModelManager
 import com.example.instantvoicetranslate.tts.TtsEngine
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -47,8 +55,8 @@ class MainViewModel @Inject constructor(
     private val modelDownloader: ModelDownloader,
     private val speechRecognizer: SpeechRecognizer,
     private val ttsEngine: TtsEngine,
-    private val nllbModelManager: NllbModelManager,
-    private val nllbTranslator: NllbTranslator,
+    private val mlKitModelManager: MlKitModelManager,
+    private val exportFiles: ExportFiles,
 ) : AndroidViewModel(application) {
 
     companion object {
@@ -68,12 +76,23 @@ class MainViewModel @Inject constructor(
     val inputMode: StateFlow<InputMode> = translationUiState.inputMode
     val interruption: StateFlow<String?> = translationUiState.interruption
     val gaps: StateFlow<List<CaptureGap>> = translationUiState.gaps
+    val segments: StateFlow<List<TranscriptSegment>> = translationUiState.segments
     val modelStatus: StateFlow<ModelStatus> = modelDownloader.status
+    val retentionEnabled: StateFlow<Boolean> = translationUiState.retentionEnabled
+    val retentionFailed: StateFlow<String?> = translationUiState.retentionFailed
+    val session: StateFlow<TranscriptSession?> = translationUiState.session
+
+    private val _exportArtifact = kotlinx.coroutines.flow.MutableStateFlow<ExportArtifact?>(null)
+    val exportArtifact: StateFlow<ExportArtifact?> = _exportArtifact.asStateFlow()
+
+    private val _exportError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     init {
+        exportFiles.cleanup()
         preloadPipelineComponents()
     }
 
@@ -147,16 +166,9 @@ class MainViewModel @Inject constructor(
                 ttsEngine.initialize(ttsLocale)
             }
 
-            if (currentSettings.offlineMode && nllbModelManager.isModelReady()) {
-                modelDownloader.updateStatus(ModelStatus.Initializing("Loading offline translation model..."))
-                try {
-                    if (!nllbTranslator.isInitialized) {
-                        nllbTranslator.initialize()
-                    }
-                    Log.i(TAG, "NLLB translator pre-loaded for offline mode")
-                } catch (e: Throwable) {
-                    Log.e(TAG, "Failed to pre-load NLLB translator", e)
-                }
+            if (currentSettings.offlineMode) {
+                // Refresh installed translation models; downloads stay in settings.
+                runCatching { mlKitModelManager.refresh() }
             }
 
             modelDownloader.updateStatus(ModelStatus.Ready)
@@ -298,6 +310,105 @@ class MainViewModel @Inject constructor(
             application.startService(intent)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to deliver route retry", e)
+        }
+    }
+
+    /** Session-scoped retention toggle, applied to a running session explicitly. */
+    fun setRetentionEnabled(enabled: Boolean) {
+        translationUiState.setRetentionEnabled(enabled)
+        if (translationUiState.isRunning.value) {
+            val intent = Intent(application, TranslationService::class.java).apply {
+                action = TranslationService.ACTION_SET_RETENTION
+                putExtra(TranslationService.EXTRA_RETENTION_ENABLED, enabled)
+            }
+            try {
+                application.startService(intent)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to deliver retention change", e)
+            }
+        }
+    }
+
+    /**
+     * Freeze the current session and write an export file. Later translations
+     * cannot change a file that is already being written.
+     */
+    fun exportSnapshot(markdown: Boolean) {
+        val current = translationUiState.session.value
+        if (current == null) {
+            _exportError.value = "No session to export"
+            return
+        }
+        val snapshot = TranscriptSnapshot(
+            sessionId = current.sessionId,
+            startedAt = current.startedAt,
+            captionMode = current.captionMode.name,
+            segments = translationUiState.segments.value.filter { it.finalOriginal != null },
+            gaps = translationUiState.gaps.value.toList(),
+        )
+        val content = if (markdown) {
+            TranscriptExporter.markdown(snapshot)
+        } else {
+            TranscriptExporter.plainText(snapshot)
+        }
+        val extension = if (markdown) "md" else "txt"
+        try {
+            val file = exportFiles.write(
+                TranscriptExporter.fileName(current.startedAt, extension),
+                content
+            )
+            _exportArtifact.value = ExportArtifact(
+                file = file,
+                mimeType = if (markdown) "text/markdown" else "text/plain",
+                suggestedName = file.name,
+            )
+            _exportError.value = null
+        } catch (e: Exception) {
+            _exportError.value = "Export failed: ${e.message}"
+        }
+    }
+
+    /** Copy the frozen export into a destination chosen by the user. */
+    fun writeExportTo(uri: Uri) {
+        val artifact = _exportArtifact.value ?: return
+        try {
+            application.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(artifact.file.readBytes())
+            } ?: throw IllegalStateException("could not open destination")
+            _exportError.value = null
+        } catch (e: Exception) {
+            _exportError.value = "Save failed: ${e.message}"
+        }
+    }
+
+    fun shareIntent(): Intent? {
+        val artifact = _exportArtifact.value ?: return null
+        val uri = FileProvider.getUriForFile(application, exportFiles.authority, artifact.file)
+        return Intent.createChooser(
+            Intent(Intent.ACTION_SEND).apply {
+                type = artifact.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "Share transcript"
+        )
+    }
+
+    fun clearExport() {
+        _exportArtifact.value = null
+    }
+
+    /** Manual source selection for a segment whose language is unsupported. */
+    fun setSegmentSourceOverride(segmentId: Long, language: String) {
+        val intent = Intent(application, TranslationService::class.java).apply {
+            action = TranslationService.ACTION_SET_SEGMENT_SOURCE
+            putExtra(TranslationService.EXTRA_SEGMENT_ID, segmentId)
+            putExtra(TranslationService.EXTRA_SEGMENT_LANGUAGE, language)
+        }
+        try {
+            application.startService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to deliver manual source selection", e)
         }
     }
 
