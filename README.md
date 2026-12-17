@@ -1,271 +1,168 @@
-# Instant Voice Translate
+# RT3
 
-> [!IMPORTANT]
-> **Archived — no longer maintained as of November 7, 2026.**
->
-> Unfortunately, I no longer have the time to maintain this project, and I no longer have a personal interest in continuing its development.
->
-> There will be no further releases, bug fixes, security updates, or support from me. Existing issues and pull requests remain available for reference, but I will no longer review or merge contributions here.
->
-> The source and documentation are preserved for reference. The instructions below describe the project before archival; compatibility with future Android versions, translation services, and model downloads is not guaranteed. If you would like to continue development, you are welcome to fork the repository under its [MIT license](LICENSE) and maintain your own version.
->
-> Thank you to everyone who used the app, reported issues, and contributed.
+Live offline captions and timestamped multilingual notes for Android.
 
-Android app for real-time voice translation. Captures audio from microphone or system audio, recognizes speech locally
-on-device via Sherpa-ONNX, translates text online (Yandex API) or offline (NLLB-200), and speaks the result via
-Android TTS.
+RT3 is a fork of the archived [InstantVoiceTranslate](https://github.com/IliyaBrook/InstantVoiceTranslate)
+(MIT licence), rebuilt around one job: reliable in-person captions on the phone microphone or a verified
+headset microphone, fully offline.
 
-## Overview
+## What it does
 
-The app runs a full voice translation pipeline as an Android foreground service:
+- **Live captions (`Live + translated`)** — revisable draft text while the speaker is still talking, replaced
+  in place by one finalized original per phrase. Streaming Zipformer ASR via Sherpa-ONNX on-device.
+- **Phrase-only mode (`Phrase only`)** — Silero VAD plus SenseVoice INT8 with per-segment language detection
+  across `en`, `zh`, `yue`, `ja`, `ko`. Never shows drafts.
+- **Verified microphone routing** — explicit Phone / Headset input modes. The active `AudioRecord` route is
+  verified before any audio reaches ASR; audio is withheld while the route is unknown or mismatched; lost routes
+  show `Retry headset` / `Switch to phone microphone` and are never switched silently. Requires Android 12+
+  (API 31) for Bluetooth headset routing.
+- **Offline translation** — ML Kit on-device translation with explicit per-language provisioning in Settings,
+  a bounded cache of active language pairs, and explicit outcomes: `Pending`, `Model not installed`,
+  `Unsupported source`, `(Same as target language)`.
+- **Timestamped multilingual notes** — opt-in `Save transcript` retention in append-only JSONL, frozen snapshot
+  export as UTF-8 Markdown or plain text, `Save file…` through the system document picker, `Share file…` through
+  the Sharesheet with a scoped FileProvider.
+- **Continuous sessions** — one session ID and timeline through screen lock, app switching and microphone
+  handoffs; missed audio is recorded as a timestamped capture gap.
+- **UI** — Material 3 with dynamic colour on Android 12+, dark mode, English and Russian.
 
-```
-Audio input (mic / system audio)
-        |
-Streaming speech recognition (Sherpa-ONNX, on-device)
-        |
-Translation -- online (Yandex API) or offline (NLLB-200)
-        |
-Text-to-speech (Android TTS)
-```
+## Status
 
-Speech recognition always runs on-device. Translation works in two modes: **online** (Yandex API, requires internet)
-or **offline** (NLLB-200-distilled-600M via ONNX Runtime, no internet needed after model download).
+Phases 0–4 of the project specification are implemented and build-verified (89 unit tests, 0 failures).
+**Physical device verification is outstanding** for every phase (routing, live partials, SenseVoice, ML Kit
+provisioning, file export and cross-device opening).
 
-## Features
-
-- **Two audio sources** -- microphone and system audio (AudioPlaybackCapture / MediaProjection)
-- **Offline speech recognition** -- streaming Zipformer models (Sherpa-ONNX), 26--188 MB per language, auto-downloaded
-  from HuggingFace
-- **Dual translation backend**:
-	- **Online** -- Yandex Translate API + fallback, LRU cache (200 entries), 13 target languages
-	- **Offline** -- NLLB-200-distilled-600M via ONNX Runtime, ~1.3 GB download, 31 target languages, no internet needed
-- **TTS playback** -- Android TTS with queue, adjustable speed (0.5x--2.0x) and pitch, audio ducking
-  (automatically lowers other apps' volume during speech)
-- **Feedback loop prevention** -- microphone muting during TTS playback
-- **7 source languages** with ASR models, **up to 31 target languages** (offline mode)
-- **Foreground service** -- background operation, notification controls (pause/resume/stop)
-- **Parallel translation** -- up to 3 concurrent translations with ordered TTS delivery
-- **i18n** -- app UI available in English and Russian (Per-App Language Preferences)
-- **Theming** -- system / light / dark, Material You dynamic colors on Android 12+
-
-## Tech Stack
-
-| Component           | Technology                                     |
-|---------------------|------------------------------------------------|
-| Language            | Kotlin (built-in AGP 9.1), JVM 17              |
-| UI                  | Jetpack Compose + Material 3 (BOM 2026.03.01)  |
-| DI                  | Hilt 2.59.2 + KSP 2.3.6                        |
-| Async               | Kotlin Coroutines + Flow / StateFlow / Channel |
-| Speech Recognition  | Sherpa-ONNX (local AAR, streaming Zipformer)   |
-| Online Translation  | Yandex Translate API + fallback (OkHttp 5.3.2) |
-| Offline Translation | NLLB-200-distilled-600M (ONNX Runtime 1.17.1)  |
-| Text-to-Speech      | Android TextToSpeech                           |
-| Settings Storage    | DataStore Preferences                          |
-| Navigation          | Navigation Compose 2.9.7                       |
-| Build               | AGP 9.1.1, Gradle 9.4.1                        |
-| Min / Target SDK    | 29 (Android 10) / 36                           |
+Known limits: ML Kit attribution is not yet shown in the app; NLLB and `onnxruntime-android` are still packaged
+but unused; no ABI filter is applied (debug APK ~151 MB with four ABIs); the online `FreeTranslator` remains for
+backward compatibility and is outside the offline MVP path.
 
 ## Requirements
 
-- **Android Studio** Ladybug or newer
-- **JDK 17**
-- **Android SDK 36** (compileSdk)
-- **Device or emulator** with API 29+ (Android 10 required for AudioPlaybackCapture)
+- JDK 17 or 21
+- Android SDK 36 (compileSdk 36, targetSdk 36, minSdk 29)
+- Device with API 29+ (API 31+ recommended, API 34+ preferred for verified headset routing)
+- `app/libs/sherpa-onnx.aar` must be present (local dependency)
 
-## Build & Run
+## Build & install
 
-```bash
-# Debug APK
-./gradlew assembleDebug
+```powershell
+$env:ANDROID_HOME = 'C:\Users\chung\AppData\Local\Android\Sdk'
+cd D:\Github\RT3\InstantVoiceTranslate
 
-# Install on connected device
-./gradlew installDebug
-
-# Full build with lint
-./gradlew build
-
-# Release APK / AAB (requires keystore.properties)
-./gradlew assembleRelease
-./gradlew bundleRelease
+.\gradlew.bat :app:assembleDebug        # debug APK
+.\gradlew.bat :app:testDebugUnitTest    # unit tests
+.\gradlew.bat :app:assembleRelease      # release APK (needs keystore.properties)
 ```
 
-> **Note:** `app/libs/sherpa-onnx.aar` must be present -- it is a local dependency for Sherpa-ONNX speech recognition.
+Debug package id: `com.elliottyangzh.rt3.debug`. Release builds need an untracked `keystore.properties`
+(`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) in the project root.
 
-## Headphones Recommended
+## Models
 
-> When using microphone mode, **use headphones** to prevent feedback loops. Without them, the ASR model picks up
-> TTS playback and re-translates its own output. Alternatively, enable "Mute mic during TTS" in Settings (may cause
-> missed speech segments).
+All models are downloaded at runtime; nothing is committed to the repository.
 
-## Supported Languages
+| Model | Source | Size | Used for |
+|---|---|---|---|
+| Streaming Zipformer (en, ru, es, de, fr, zh, ko) | HuggingFace (see `ModelDownloader`) | 26–188 MB each | `Live + translated` |
+| English punctuation (CNN-BiLSTM + bpe.vocab) | GitHub releases | small | English finalized text |
+| `silero_vad.onnx` | k2-fsa/sherpa-onnx release `asr-models` | 643,854 B | Phrase boundaries in both modes |
+| SenseVoice INT8 (`model.int8.onnx`, `tokens.txt`) | HuggingFace `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` | 239,233,841 B + 315,894 B | `Phrase only` |
+| ML Kit language models | Google ML Kit (`com.google.mlkit:translate:17.0.3`) | per language | Offline translation (downloaded explicitly in Settings → Offline translation) |
 
-Source languages require a local ASR model (26--188 MB, auto-downloaded). Target language availability depends on
-translation mode.
+The ASR models download automatically on the first session in a mode. ML Kit language models download only from
+Settings → Offline translation, never on the live caption path.
 
-| Language   | Code | Source (ASR) | Target: Online | Target: Offline |
-|------------|------|--------------|----------------|-----------------|
-| English    | en   | yes          | yes            | yes             |
-| Russian    | ru   | yes          | yes            | yes             |
-| Spanish    | es   | yes          | yes            | yes             |
-| German     | de   | yes          | yes            | yes             |
-| French     | fr   | yes          | yes            | yes             |
-| Chinese    | zh   | yes          | yes            | yes             |
-| Korean     | ko   | yes          | yes            | yes             |
-| Japanese   | ja   | --           | yes            | yes             |
-| Portuguese | pt   | --           | yes            | yes             |
-| Italian    | it   | --           | yes            | yes             |
-| Turkish    | tr   | --           | yes            | yes             |
-| Arabic     | ar   | --           | yes            | yes             |
-| Hindi      | hi   | --           | yes            | yes             |
-| Ukrainian  | uk   | --           | --             | yes             |
-| Polish     | pl   | --           | --             | yes             |
-| Dutch      | nl   | --           | --             | yes             |
-| Swedish    | sv   | --           | --             | yes             |
-| Czech      | cs   | --           | --             | yes             |
-| Romanian   | ro   | --           | --             | yes             |
-| Hungarian  | hu   | --           | --             | yes             |
-| Greek      | el   | --           | --             | yes             |
-| Danish     | da   | --           | --             | yes             |
-| Finnish    | fi   | --           | --             | yes             |
-| Norwegian  | no   | --           | --             | yes             |
-| Thai       | th   | --           | --             | yes             |
-| Vietnamese | vi   | --           | --             | yes             |
-| Indonesian | id   | --           | --             | yes             |
-| Malay      | ms   | --           | --             | yes             |
-| Hebrew     | he   | --           | --             | yes             |
-| Bulgarian  | bg   | --           | --             | yes             |
-| Georgian   | ka   | --           | --             | yes             |
+## Supported languages
 
-## Usage
+| Language | Streaming ASR | SenseVoice (Phrase only) | ML Kit translation |
+|---|---|---|---|
+| English (`en`) | yes | yes | yes |
+| Chinese (`zh`, Simplified only) | yes | yes | yes |
+| Cantonese (`yue`) | no | yes | no — optional best-effort `yue -> zh` pivot, off by default |
+| Japanese (`ja`) | no | yes | yes |
+| Korean (`ko`) | yes | yes | yes |
+| Russian, Spanish, German, French | yes | no | yes |
 
-1. On first launch, the app downloads the ASR model for the selected source language from HuggingFace.
-2. Select audio source: **Microphone** or **System Audio**.
-3. Tap the microphone button to start translation. System Audio requires screen capture permission.
-4. Translated text appears on the main card; original phrase shown below.
-5. Control via notification: pause, resume, stop.
-
-### Offline Translation Setup
-
-1. Open Settings and scroll to **Offline Translation**.
-2. Tap **Download** to get the NLLB-200 model (~1.3 GB, 5 files from HuggingFace).
-3. Once downloaded, toggle **Offline mode** on. The target language list expands to 31 languages.
-4. The model uses ~900 MB RAM when loaded.
-
-### Settings
-
-- **App Language** -- English, Russian, or system default
-- **Languages** -- source (7 with ASR) and target (13 online / 31 offline)
-- **Offline Translation** -- download/delete NLLB model, toggle offline mode
-- **TTS** -- speech rate, pitch, auto-playback, mic muting during TTS, audio ducking
-- **Display** -- show/hide original text and partial ASR results
-- **Theme** -- system / light / dark
-
-## Project Structure
-
-```
-app/src/main/java/com/example/instantvoicetranslate/
-|
-|-- MainActivity.kt                    # Activity, navigation, permissions
-|-- InstantVoiceTranslateApp.kt        # Application, notification channel
-|
-|-- asr/
-|   |-- SpeechRecognizer.kt            # ASR interface
-|   |-- SherpaOnnxRecognizer.kt        # Sherpa-ONNX Zipformer implementation
-|
-|-- audio/
-|   |-- AudioCaptureManager.kt         # Mic and system audio capture
-|   |-- AudioDiagnostics.kt            # Raw audio WAV recording (debug)
-|
-|-- data/
-|   |-- TranslationUiState.kt          # Singleton UI state (StateFlow)
-|   |-- SettingsRepository.kt          # Settings via DataStore
-|   |-- ModelDownloader.kt             # ASR model download from HuggingFace
-|
-|-- di/
-|   |-- AppModule.kt                   # Hilt bindings
-|
-|-- service/
-|   |-- TranslationService.kt          # Foreground service, pipeline orchestrator
-|
-|-- translation/
-|   |-- TextTranslator.kt              # Translation interface
-|   |-- FreeTranslator.kt              # Online: Yandex API + fallback, LRU cache
-|   |-- NllbTranslator.kt              # Offline: NLLB-200 via ONNX Runtime
-|   |-- NllbModelManager.kt            # NLLB model download and lifecycle
-|   |-- NllbTokenizer.kt               # SentencePiece tokenizer for NLLB
-|   |-- SentencePieceBpe.kt            # Pure Kotlin BPE tokenizer (no native deps)
-|   |-- NllbLanguageCodes.kt           # ISO 639-1 to NLLB code mapping
-|
-|-- tts/
-|   |-- TtsEngine.kt                   # Android TTS with queue
-|
-|-- ui/
-    |-- screens/
-    |   |-- MainScreen.kt              # Main screen: translation display
-    |   |-- SettingsScreen.kt          # Settings screen
-    |-- theme/
-    |   |-- Theme.kt                   # Material 3, dynamic colors
-    |-- utils/
-    |   |-- LanguageUtils.kt           # Language lists and display names
-    |-- viewmodel/
-        |-- MainViewModel.kt           # Main screen ViewModel
-        |-- SettingsViewModel.kt       # Settings ViewModel
-```
+ML Kit translation is strongest when English is one side of the pair; non-English pairs pivot through English.
 
 ## Architecture
 
-MVVM with a foreground service as the central orchestrator:
+```
+UI (Compose) <-> ViewModels <-> TranslationUiState (StateFlow)
+                                   ^
+                           TranslationService (foreground)
+                                   |
+   AudioCaptureManager (mic / system audio, route verification, gaps, epochs)
+                                   |
+                        PhraseSegmenter  (Silero VAD owns boundaries and IDs)
+                                   |
+              +--------------------+--------------------+
+              |                                         |
+   SherpaOnnxRecognizer (streaming)          SenseVoiceRecognizer (phrase only)
+              |                                         |
+              +--------------------+--------------------+
+                                   |
+        MlKitTranslator (offline, pooled per language pair)  or  FreeTranslator (online)
+                                   |
+                     TtsEngine (optional) + TranscriptStore / Eporter
+```
+
+- **`service/TranslationService`** — foreground service orchestrating capture, segmentation, ASR, translation,
+  retention and TTS. Serialises JNI work on a single-thread dispatcher, uses session generation tokens, and
+  shuts down in order: stop capture, flush the segmenter, allow a bounded translation interval, release native
+  objects.
+- **`audio/AudioCaptureManager`** — 16 kHz mono PCM, 100 ms chunks; requests the input device on API 31+, verifies
+  the actual `AudioRecord` route, withholds audio until it matches, records timestamped capture gaps and bumps a
+  capture epoch on any input change.
+- **`asr/PhraseSegmenter`** — the single owner of phrase boundaries and segment IDs over a `VadBackend`
+  (`SherpaVadBackend`). Accumulates gaps into the timeline, flags forced endpoints, closes and rebases on input
+  changes, flushes on Stop.
+- **`asr/SherpaOnnxRecognizer`** — streaming Zipformer with endpointing disabled; one stream per segment;
+  drafts coalesce, finals are returned synchronously.
+- **`asr/SenseVoiceRecognizer`** — offline `OfflineRecognizer` with language `auto`, ITN on, `<|...|>` tags
+  stripped; returns the result language ID.
+- **`translation/MlKitTranslator`** — `TextTranslator` backed by ML Kit; `TranslatorCache` (4 pairs, lease-based,
+  never closes an in-use translator); `MlKitModelManager` for readiness and provisioning.
+- **`data/transcript/*`** — append-only JSONL events (schema v1), replay tolerant of a truncated tail.
+- **`export/*`** — frozen snapshots, Markdown escaping, Markdown/plain-text exporters, timestamped filenames,
+  temporary export files cleaned by age.
+- **`data/TranslationUiState`** — typed `TranscriptSegment` list, capture gaps, route state, retention state;
+  derived text views for compatibility.
+
+## Project structure
 
 ```
-UI (Compose)  <-->  ViewModel  <-->  TranslationUiState (singleton StateFlow)
-                                            ^
-                                            |
-                                    TranslationService (foreground)
-                                            |
-                        +-------------------+-------------------+
-                        |                   |                   |
-                AudioCaptureManager  SherpaOnnxRecognizer  TextTranslator
-                (mic / system audio)  (streaming ASR)      |             |
-                                                     FreeTranslator  NllbTranslator
-                                                     (online)       (offline/ONNX)
-                                                           |
-                                                       TtsEngine
-                                                   (playback queue)
+app/src/main/java/com/elliottyangzh/rt3/
+  MainActivity.kt, Rt3Application.kt
+  asr/         CaptionMode, SegmentEvents, VadBackend, SherpaVadBackend, PhraseSegmenter,
+               SpeechRecognizer, SherpaOnnxRecognizer, SenseVoiceRecognizer
+  audio/       AudioCaptureManager, AudioDiagnostics, InputRoute, InputRouteController
+  data/        TranslationUiState, SettingsRepository, ModelDownloader, DownloadUtils, TranscriptSegment
+  data/transcript/  TranscriptEvent, TranscriptWriter, TranscriptReader, TranscriptStore
+  di/          AppModule
+  export/      TranscriptExporter, MarkdownEscaper, ExportFiles, ExportArtifact
+  service/     TranslationService
+  translation/ TextTranslator, FreeTranslator, MlKitTranslator, MlKitModelManager, TranslatorCache,
+               TranslationLanguages, TranslationExceptions, Nllb* (legacy)
+  tts/         TtsEngine
+  ui/          screens (MainScreen, SettingsScreen), theme, utils, viewmodel
 ```
-
-- **TranslationUiState** -- singleton StateFlow bridging the foreground service and Compose UI without Activity
-  lifecycle binding. Keeps a rolling history of last 10 segments.
-- **TranslationService** -- manages audio capture, ASR, translation (parallel, up to 3 concurrent), and TTS.
-  Selects `FreeTranslator` or `NllbTranslator` based on the offline mode setting.
-- **NllbTranslator** -- uses two separate decoder ONNX models (no-cache + with-past) to avoid an Android ONNX Runtime
-  crash with the merged decoder's If-node. Pure Kotlin SentencePiece BPE tokenizer (no native dependencies).
-- **TtsEngine** -- Channel-based queue for sequential playback; `isSpeaking` StateFlow prevents feedback loops.
 
 ## Permissions
 
-| Permission                            | Purpose                                |
-|---------------------------------------|----------------------------------------|
-| `RECORD_AUDIO`                        | Microphone recording                   |
-| `FOREGROUND_SERVICE`                  | Background service operation           |
-| `FOREGROUND_SERVICE_MICROPHONE`       | Foreground service type: microphone    |
-| `FOREGROUND_SERVICE_MEDIA_PROJECTION` | Foreground service type: system audio  |
-| `POST_NOTIFICATIONS`                  | Notifications (Android 13+)            |
-| `INTERNET`                            | Translation API and model downloads    |
-| `ACCESS_NETWORK_STATE`                | Network availability check             |
-| `WAKE_LOCK`                           | Prevent sleep during service operation |
+| Permission | Purpose |
+|---|---|
+| `RECORD_AUDIO` | Microphone capture |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION` | Foreground capture service |
+| `POST_NOTIFICATIONS` | Capture notification with Stop / Pause |
+| `MODIFY_AUDIO_SETTINGS` | Request and restore input routing |
+| `BLUETOOTH_CONNECT` | Select a Bluetooth headset input |
+| `INTERNET`, `ACCESS_NETWORK_STATE` | Model downloads and optional online translation |
+| `WAKE_LOCK` | Keep capture alive with the screen off |
 
-## Default Configuration
+Retained transcripts are excluded from cloud backup and device transfer.
 
-| Parameter              | Value        |
-|------------------------|--------------|
-| Source language        | English (en) |
-| Target language        | Russian (ru) |
-| Audio source           | Microphone   |
-| Translation mode       | Online       |
-| TTS speed              | 1.0x         |
-| TTS pitch              | 1.0x         |
-| Auto-playback          | Enabled      |
-| Mute microphone on TTS | Disabled     |
-| Audio ducking          | Disabled     |
-| Theme                  | System       |
+## Licence
+
+MIT. Derived from [InstantVoiceTranslate](https://github.com/IliyaBrook/InstantVoiceTranslate) by Iliya Brook and
+contributors; see `LICENSE`.
