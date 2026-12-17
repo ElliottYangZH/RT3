@@ -73,17 +73,6 @@ fun SettingsScreen(
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val mlKitDownloaded by viewModel.mlKitDownloaded.collectAsStateWithLifecycle()
-    val savedSessions by viewModel.savedSessions.collectAsStateWithLifecycle()
-    val exportArtifact by viewModel.exportArtifact.collectAsStateWithLifecycle()
-    val exportError by viewModel.exportError.collectAsStateWithLifecycle()
-
-    val appContext = LocalContext.current
-    val saveMdLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/markdown")
-    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
-    val saveTxtLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri -> uri?.let { viewModel.writeExportTo(it) } }
 
     Scaffold(
         topBar = {
@@ -145,26 +134,6 @@ fun SettingsScreen(
                 onDelete = { viewModel.deleteMlKitLanguage(it) },
             )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
-
-            // Saved transcripts
-            SectionHeader(stringResource(R.string.saved_transcripts_title))
-            SavedTranscriptsSection(
-                sessions = savedSessions,
-                exportArtifact = exportArtifact,
-                exportError = exportError,
-                onExportMd = { viewModel.exportSavedSession(it, true) },
-                onExportTxt = { viewModel.exportSavedSession(it, false) },
-                onDelete = { viewModel.deleteSavedSession(it) },
-                onSaveFile = { artifact ->
-                    if (artifact.mimeType == "text/markdown") {
-                        saveMdLauncher.launch(artifact.suggestedName)
-                    } else {
-                        saveTxtLauncher.launch(artifact.suggestedName)
-                    }
-                },
-                onShareFile = { viewModel.shareIntent()?.let { appContext.startActivity(it) } },
-            )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
 
@@ -459,95 +428,6 @@ private fun OfflineTranslationSection(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
-@Composable
-private fun SavedTranscriptsSection(
-    sessions: List<SavedSession>,
-    exportArtifact: ExportArtifact?,
-    exportError: String?,
-    onExportMd: (String) -> Unit,
-    onExportTxt: (String) -> Unit,
-    onDelete: (String) -> Unit,
-    onSaveFile: (ExportArtifact) -> Unit,
-    onShareFile: () -> Unit,
-) {
-    if (sessions.isEmpty()) {
-        Text(
-            text = stringResource(R.string.no_saved_sessions),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-
-    sessions.forEach { session ->
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = formatSessionStart(session.startedAtEpochMs),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    text = stringResource(R.string.saved_session_segments, session.segmentCount),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { onExportMd(session.sessionId) }) {
-                        Text(stringResource(R.string.export_markdown))
-                    }
-                    TextButton(onClick = { onExportTxt(session.sessionId) }) {
-                        Text(stringResource(R.string.export_text))
-                    }
-                    TextButton(onClick = { onDelete(session.sessionId) }) {
-                        Text(stringResource(R.string.action_delete_session))
-                    }
-                }
-            }
-        }
-    }
-
-    if (exportArtifact != null) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = exportArtifact.suggestedName,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { onSaveFile(exportArtifact) }) {
-                Text(stringResource(R.string.save_file))
-            }
-            FilledTonalButton(onClick = onShareFile) {
-                Text(stringResource(R.string.share_file))
-            }
-        }
-    }
-
-    if (exportError != null) {
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = exportError,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error,
-        )
-    }
-}
-
-private fun formatSessionStart(epochMs: Long): String {
-    val formatter = java.time.format.DateTimeFormatter.ofPattern(
-        "yyyy-MM-dd HH:mm",
-        java.util.Locale.getDefault()
-    )
-    return java.time.Instant.ofEpochMilli(epochMs)
-        .atZone(java.time.ZoneId.systemDefault())
-        .format(formatter)
-}
-
 @Composable
 private fun SectionHeader(title: String) {
     Text(

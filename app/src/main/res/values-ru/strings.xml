@@ -6,14 +6,39 @@
     <string name="action_settings">Настройки</string>
     <string name="action_stop">Стоп</string>
     <string name="action_start">Старт</string>
+    <string name="action_pause">Пауза</string>
+    <string name="action_resume">Продолжить</string>
+    <string name="action_history">Сохранённые расшифровки</string>
     <string name="label_translation">Перевод</string>
     <string name="placeholder_translation">Нажмите кнопку микрофона для начала перевода</string>
     <string name="label_original">Оригинал</string>
     <string name="label_partial_asr">Частичное распознавание</string>
     <string name="placeholder_ellipsis">…</string>
     <string name="status_listening">Слушаю…</string>
+    <string name="status_paused">Пауза</string>
     <string name="audio_source_microphone">Микрофон</string>
     <string name="audio_source_system_audio">Системный звук</string>
+    <string name="label_audio_source">Источник звука</string>
+    <string name="label_microphone">Микрофон</string>
+    <string name="label_captions">Субтитры</string>
+    <string name="label_draft">Слушаю</string>
+    <string name="empty_state_title">Готово к субтитрам</string>
+    <string name="empty_state_body">Выберите исходный и целевой языки, микрофон, затем нажмите «Старт».</string>
+    <string name="save_short">Сохранить</string>
+    <string name="export_section_title">Экспорт</string>
+    <string name="language_pair">%1$s \u2192 %2$s</string>
+    <string name="status_translation_pending">Ожидание</string>
+    <string name="status_translation_model_missing">Модель не установлена</string>
+    <string name="status_translation_unsupported">Язык не поддерживается</string>
+    <string name="status_translation_same">(Совпадает с целевым языком)</string>
+    <string name="status_translation_failed">Ошибка перевода</string>
+    <string name="error_export_no_session">Нет сессии для экспорта</string>
+    <string name="error_export_failed">Ошибка экспорта: %1$s</string>
+    <string name="error_save_failed">Ошибка сохранения: %1$s</string>
+    <string name="error_history_read_failed">Не удалось прочитать сохранённую расшифровку</string>
+    <string name="share_chooser_title">Поделиться расшифровкой</string>
+    <string name="error_mic_permission">Нужно разрешение на микрофон</string>
+    <string name="error_start_failed">Не удалось запустить запись: %1$s</string>
 
     <!-- Model Status -->
     <string name="model_not_downloaded">Модель STT не загружена</string>
@@ -22,6 +47,21 @@
     <string name="model_initializing">Инициализация…</string>
     <string name="model_download_error">Ошибка загрузки: %1$s</string>
     <string name="action_retry">Повторить</string>
+
+    <!-- Input routing -->
+    <string name="input_mode_phone">Микрофон телефона</string>
+    <string name="input_mode_headset">Микрофон гарнитуры</string>
+    <string name="route_state_idle">Маршрут не запущен</string>
+    <string name="route_state_verifying">Проверка маршрута</string>
+    <string name="route_state_phone_active">Активен микрофон телефона</string>
+    <string name="route_state_headset_active">Активен микрофон гарнитуры</string>
+    <string name="route_state_route_lost">Маршрут гарнитуры потерян</string>
+    <string name="route_state_unavailable">Маршрут недоступен</string>
+    <string name="action_retry_headset">Повторить гарнитуру</string>
+    <string name="action_switch_to_phone">Переключить на микрофон телефона</string>
+    <string name="caption_mode_live">В реальном времени + перевод</string>
+    <string name="caption_mode_phrase">Только фразы</string>
+    <string name="error_record_audio_denied">Нет разрешения на микрофон</string>
 
     <!-- Settings Screen -->
     <string name="title_settings">Настройки</string>
@@ -62,6 +102,24 @@
     <string name="offline_model_size">NLLB-200 (~1.3 ГБ)</string>
     <string name="action_delete_model">Удалить модель</string>
     <string name="offline_download_failed">Ошибка загрузки</string>
+    <string name="mlkit_models_hint">Загрузите нужные языки до перехода в офлайн-режим.</string>
+    <string name="mlkit_installed">Установлена</string>
+    <string name="mlkit_not_installed">Не установлена</string>
+    <string name="label_cantonese_fallback">Кантонский → китайский (приблизительно)</string>
+    <string name="cantonese_fallback_hint">Кантонский сохраняется как исходный язык. Текст переводится как китайский и может быть неточным.</string>
+    <string name="unsupported_source_title">Исходный язык не поддерживается. Выберите язык:</string>
+
+    <!-- Transcript retention and export -->
+    <string name="save_transcript_label">Сохранять расшифровку</string>
+    <string name="retention_failed">Не удалось сохранить расшифровку. Запись продолжается.</string>
+    <string name="export_markdown">Экспорт .md</string>
+    <string name="export_text">Экспорт .txt</string>
+    <string name="save_file">Сохранить файл...</string>
+    <string name="share_file">Поделиться файлом...</string>
+    <string name="saved_transcripts_title">Сохранённые расшифровки</string>
+    <string name="no_saved_sessions">Сохранённых расшифровок пока нет.</string>
+    <string name="saved_session_segments">Сегментов: %1$d</string>
+    <string name="action_delete_session">Удалить</string>
 
     <!-- App Language Section -->
     <string name="section_app_language">Язык приложения</string>

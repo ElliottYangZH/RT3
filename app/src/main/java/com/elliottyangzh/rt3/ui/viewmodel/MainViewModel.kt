@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.elliottyangzh.rt3.R
 import com.elliottyangzh.rt3.asr.CaptionMode
 import com.elliottyangzh.rt3.asr.SpeechRecognizer
 import com.elliottyangzh.rt3.audio.AudioCaptureManager
@@ -26,6 +27,9 @@ import com.elliottyangzh.rt3.data.TranscriptSegment
 import com.elliottyangzh.rt3.data.TranscriptSession
 import com.elliottyangzh.rt3.export.ExportArtifact
 import com.elliottyangzh.rt3.export.ExportFiles
+import com.elliottyangzh.rt3.data.transcript.SavedSession
+import com.elliottyangzh.rt3.data.transcript.TranscriptStore
+import com.elliottyangzh.rt3.export.SavedSessionExport
 import com.elliottyangzh.rt3.export.TranscriptExporter
 import com.elliottyangzh.rt3.export.TranscriptSnapshot
 import com.elliottyangzh.rt3.translation.MlKitModelManager
@@ -57,6 +61,7 @@ class MainViewModel @Inject constructor(
     private val ttsEngine: TtsEngine,
     private val mlKitModelManager: MlKitModelManager,
     private val exportFiles: ExportFiles,
+    private val transcriptStore: TranscriptStore,
 ) : AndroidViewModel(application) {
 
     companion object {
@@ -88,11 +93,15 @@ class MainViewModel @Inject constructor(
     private val _exportError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val exportError: StateFlow<String?> = _exportError.asStateFlow()
 
+    private val _savedSessions = kotlinx.coroutines.flow.MutableStateFlow<List<SavedSession>>(emptyList())
+    val savedSessions: StateFlow<List<SavedSession>> = _savedSessions.asStateFlow()
+
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     init {
         exportFiles.cleanup()
+        refreshSavedSessions()
         preloadPipelineComponents()
     }
 
@@ -191,7 +200,7 @@ class MainViewModel @Inject constructor(
 
     fun startTranslation() {
         if (!hasRecordPermission()) {
-            translationUiState.setError("Microphone permission is required")
+            translationUiState.setError(application.getString(R.string.error_mic_permission))
             return
         }
         translationUiState.setStarting(true)
@@ -211,7 +220,7 @@ class MainViewModel @Inject constructor(
             application.startForegroundService(intent)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start the capture service", e)
-            translationUiState.setError("Could not start capture: ${e.message}")
+            translationUiState.setError(application.getString(R.string.error_start_failed, e.message))
         }
     }
 
@@ -238,7 +247,7 @@ class MainViewModel @Inject constructor(
             application.startForegroundService(intent)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start the capture service", e)
-            translationUiState.setError("Could not start capture: ${e.message}")
+            translationUiState.setError(application.getString(R.string.error_start_failed, e.message))
         }
     }
 
@@ -336,7 +345,7 @@ class MainViewModel @Inject constructor(
     fun exportSnapshot(markdown: Boolean) {
         val current = translationUiState.session.value
         if (current == null) {
-            _exportError.value = "No session to export"
+            _exportError.value = application.getString(R.string.error_export_no_session)
             return
         }
         val snapshot = TranscriptSnapshot(
@@ -364,7 +373,7 @@ class MainViewModel @Inject constructor(
             )
             _exportError.value = null
         } catch (e: Exception) {
-            _exportError.value = "Export failed: ${e.message}"
+            _exportError.value = application.getString(R.string.error_export_failed, e.message)
         }
     }
 
@@ -377,7 +386,7 @@ class MainViewModel @Inject constructor(
             } ?: throw IllegalStateException("could not open destination")
             _exportError.value = null
         } catch (e: Exception) {
-            _exportError.value = "Save failed: ${e.message}"
+            _exportError.value = application.getString(R.string.error_save_failed, e.message)
         }
     }
 
@@ -390,7 +399,7 @@ class MainViewModel @Inject constructor(
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             },
-            "Share transcript"
+            application.getString(R.string.share_chooser_title)
         )
     }
 
@@ -409,6 +418,72 @@ class MainViewModel @Inject constructor(
             application.startService(intent)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to deliver manual source selection", e)
+        }
+    }
+
+    fun pauseTranslation() {
+        val intent = Intent(application, TranslationService::class.java).apply {
+            action = TranslationService.ACTION_PAUSE
+        }
+        try {
+            application.startService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to deliver Pause", e)
+        }
+    }
+
+    fun resumeTranslation() {
+        val intent = Intent(application, TranslationService::class.java).apply {
+            action = TranslationService.ACTION_RESUME
+        }
+        try {
+            application.startService(intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to deliver Resume", e)
+        }
+    }
+
+    fun refreshSavedSessions() {
+        viewModelScope.launch {
+            _savedSessions.value = runCatching { transcriptStore.listSessions() }.getOrDefault(emptyList())
+        }
+    }
+
+    fun deleteSavedSession(sessionId: String) {
+        viewModelScope.launch {
+            runCatching { transcriptStore.delete(sessionId) }
+            refreshSavedSessions()
+        }
+    }
+
+    fun exportSavedSession(sessionId: String, markdown: Boolean) {
+        viewModelScope.launch {
+            val replay = runCatching { transcriptStore.open(sessionId) }.getOrNull()
+            val snapshot = replay?.let { SavedSessionExport.snapshot(it) }
+            if (snapshot == null) {
+                _exportError.value = application.getString(R.string.error_history_read_failed)
+                return@launch
+            }
+            val content = if (markdown) {
+                TranscriptExporter.markdown(snapshot)
+            } else {
+                TranscriptExporter.plainText(snapshot)
+            }
+            val extension = if (markdown) "md" else "txt"
+            try {
+                val file = exportFiles.write(
+                    TranscriptExporter.fileName(snapshot.startedAt, extension),
+                    content
+                )
+                _exportArtifact.value = ExportArtifact(
+                    file = file,
+                    mimeType = if (markdown) "text/markdown" else "text/plain",
+                    suggestedName = file.name,
+                )
+                _exportError.value = null
+            } catch (e: Exception) {
+                _exportError.value = application.getString(R.string.error_export_failed, e.message)
+            }
         }
     }
 

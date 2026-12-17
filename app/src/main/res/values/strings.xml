@@ -115,4 +115,30 @@
     <string name="action_retry_headset">Retry headset</string>
     <string name="action_switch_to_phone">Switch to phone microphone</string>
     <string name="error_record_audio_denied">Microphone permission denied</string>
+    <!-- UI refresh -->
+    <string name="action_history">Saved transcripts</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="label_audio_source">Audio source</string>
+    <string name="label_microphone">Microphone</string>
+    <string name="label_captions">Captions</string>
+    <string name="label_draft">Listening</string>
+    <string name="status_paused">Paused</string>
+    <string name="status_translation_pending">Pending</string>
+    <string name="status_translation_model_missing">Model not installed</string>
+    <string name="status_translation_unsupported">Unsupported source</string>
+    <string name="status_translation_same">(Same as target language)</string>
+    <string name="status_translation_failed">Translation failed</string>
+    <string name="empty_state_title">Ready to caption</string>
+    <string name="empty_state_body">Choose a source and target language, select your microphone, then tap Start.</string>
+    <string name="save_short">Save</string>
+    <string name="export_section_title">Export</string>
+    <string name="language_pair">%1$s \u2192 %2$s</string>
+    <string name="error_export_no_session">No session to export</string>
+    <string name="error_export_failed">Export failed: %1$s</string>
+    <string name="error_save_failed">Save failed: %1$s</string>
+    <string name="error_history_read_failed">Could not read the saved transcript</string>
+    <string name="share_chooser_title">Share transcript</string>
+    <string name="error_mic_permission">Microphone permission is required</string>
+    <string name="error_start_failed">Could not start capture: %1$s</string>
 </resources>
